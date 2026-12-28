@@ -3,7 +3,9 @@
 # the pool arrays it rewrites, pool_arrays), the driver segment words it reads (drv_reads) and those the replay does not fill (unfillable), and a pixel shader's raster facts
 # (raster_facts). Functions of the MSL text and the library ABI (dmsh_abi.py) only, with no build state, so tests import them. Part of the translation chain (dmsh_chain.FILES)
 # and of every shader's cache key (dmsh_build.py CODE_FP): what they find goes into the shader's library and its reflection json.
-import re
+import bisect
+import itertools
+import math, re, struct
 import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 
 # The NVN driver's constant segments have one layout in every game, which dm/gfx/nvn/dmsh_abi.h holds for the host and this build (through dmsh_abi.py); nvn_mtl.m fills them the same way at run time.
@@ -14,10 +16,10 @@ import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 #   c2 C2_IMG + 8 r: images (nvnCommandBufferBindImage), slot r < C2_IMG_SLOTS
 #   c2 C2_SEPTEX + 8 r: separate textures (nvnCommandBufferBindSeparateTexture), reported as slot SEPTEX_SLOT0 + r, where the host binds them (hle_nvn.c, NVN_SEPTEX_SLOT0)
 #   c2 C2_SAMP + 8 r: separate samplers (nvnCommandBufferBindSeparateSampler), slot r < C2_SEP_SLOTS
-#   c0 base + 0x10 r: storage buffer r (64-bit address, 32-bit size), base C0_SSBO_<stage> (the hull / domain stages' bases were never seen)
+#   c0 base + 0x10 r: storage buffer r (64-bit address, 32-bit size), base C0_SSBO_<stage> (the hull stage's base was never seen)
 TEX_BASE, IMG_BASE, IMG_SLOTS, SEPTEX_BASE, SEPTEX_SLOT0, SAMP_BASE = abi.C2_TEX, abi.C2_IMG, abi.C2_IMG_SLOTS, abi.C2_SEPTEX, abi.SEPTEX_SLOT0, abi.C2_SAMP
 
-SSBO = {'vs': abi.C0_SSBO_VS, 'cs': abi.C0_SSBO_CS, 'gs': abi.C0_SSBO_GS, 'ps': abi.C0_SSBO_PS, 'ts': abi.C0_SSBO_TS, 'ms': abi.C0_SSBO_MS}
+SSBO = {'vs': abi.C0_SSBO_VS, 'ds': abi.C0_SSBO_DS, 'cs': abi.C0_SSBO_CS, 'gs': abi.C0_SSBO_GS, 'ps': abi.C0_SSBO_PS, 'ts': abi.C0_SSBO_TS, 'ms': abi.C0_SSBO_MS}
 
 def attributes(src):
     """The vertex attribute declarations, as matches of (type, name, location). Searched only in the lines from the first to the last: from any word of a 220 KB source the pattern costs 9 ms"""
@@ -53,6 +55,328 @@ def far_plane(body):
     if re.fullmatch(r'_\d+', v): return len(re.findall(r'(?<![\w.])%s\s*=[^=]' % re.escape(v), body)) == 1
     return re.fullmatch(r'-?\d+\.\d*(?:e[+-]?\d+)?', v) is not None
 
+_U32_MASK = (1 << 32) - 1
+_I32_SIGN = 1 << 31
+def _f32(x):
+    v = float(x)
+    try: return struct.unpack('<f', struct.pack('<f', v))[0]
+    except OverflowError: return math.copysign(math.inf, v)
+def _f2i(x): return struct.unpack('<i', struct.pack('<f', _f32(x)))[0]
+def _i2f(x): return struct.unpack('<f', struct.pack('<I', int(x) & _U32_MASK))[0]
+def _i32(x):
+    x = int(x) & _U32_MASK
+    return x - (1 << 32) if x & _I32_SIGN else x
+def _u32(x): return int(x) & _U32_MASK
+
+def _eval_fs_expr(expr, env, vid):
+    expr = expr.strip()
+    if expr in env: return env[expr]
+    if expr == 'gl_VertexIndex': return ('u', _u32(vid))
+    if expr == '(*spvDescriptorSet0.vp_c0)._m0[100].x': return ('f', 0.0)   # baseVertex (0 when draw first == 0)
+    if re.fullmatch(r'-?\d+\.\d*(?:e[+-]?\d+)?', expr): return ('f', _f32(float(expr)))
+    if re.fullmatch(r'-?\d+u?', expr):
+        return ('u', _u32(int(expr[:-1]))) if expr.endswith('u') else ('i', _i32(int(expr)))
+    if expr.startswith('(') and expr.endswith(')'):
+        d = 0
+        for c in expr[:-1]:
+            if c == '(': d += 1
+            elif c == ')': d -= 1
+            if d == 0: break
+        else:
+            return _eval_fs_expr(expr[1:-1], env, vid)
+    if expr.startswith('~'):
+        r = _eval_fs_expr(expr[1:], env, vid)
+        if not r or r[0] == 'f': return None
+        return (r[0], _i32(~r[1]) if r[0] == 'i' else _u32(~r[1]))
+    if expr.startswith('-'):
+        r = _eval_fs_expr(expr[1:], env, vid)
+        if not r: return None
+        return ('f', _f32(-r[1])) if r[0] == 'f' else (r[0], _i32(-r[1]) if r[0] == 'i' else _u32(-r[1]))
+    m = re.fullmatch(r'(as_type<float>|as_type<int>|as_type<uint>|float|int|uint)\((.*)\)', expr)
+    if m:
+        fn, inner = m.group(1), m.group(2)
+        d = 0
+        for c in inner:
+            if c == '(': d += 1
+            elif c == ')': d -= 1
+            if d < 0: break
+        else:
+            if d == 0:
+                r = _eval_fs_expr(inner, env, vid)
+                if not r: return None
+                t, v = r
+                if fn == 'as_type<float>': return ('f', _i2f(v) if t != 'f' else v)
+                if fn == 'as_type<int>': return ('i', _f2i(v) if t == 'f' else _i32(v))
+                if fn == 'as_type<uint>': return ('u', _u32(_f2i(v)) if t == 'f' else _u32(v))
+                if fn == 'float': return ('f', _f32(v))
+                if fn == 'int': return ('i', _i32(int(v))) if math.isfinite(v) else None
+                if fn == 'uint': return ('u', _u32(int(v))) if math.isfinite(v) else None
+    if expr.startswith('fma(') and expr.endswith(')'):
+        args, cur, d = [], [], 0
+        for c in expr[4:-1]:
+            if c == ',' and d == 0: args.append(''.join(cur)); cur = []
+            else:
+                if c == '(': d += 1
+                elif c == ')': d -= 1
+                cur.append(c)
+        args.append(''.join(cur))
+        if len(args) == 3:
+            rs = [_eval_fs_expr(a, env, vid) for a in args]
+            if all(rs): return ('f', _f32(rs[0][1] * rs[1][1] + rs[2][1]))
+    for ops in (('|',), ('^',), ('&',), ('<<', '>>'), ('+', '-'), ('*', '/')):
+        d = 0
+        for i in range(len(expr) - 1, 0, -1):
+            c = expr[i]
+            if c == ')': d += 1
+            elif c == '(': d -= 1
+            elif d == 0:
+                for op in ops:
+                    if expr[i:i + len(op)] == op and expr[i - 1] == ' ' and i + len(op) < len(expr) and expr[i + len(op)] == ' ':
+                        L = _eval_fs_expr(expr[:i], env, vid)
+                        R = _eval_fs_expr(expr[i + len(op):], env, vid)
+                        if not L or not R: return None
+                        t = 'f' if L[0] == 'f' or R[0] == 'f' else L[0]
+                        a, b = L[1], R[1]
+                        if op == '+': return (t, _f32(a + b) if t == 'f' else (_i32(a + b) if t == 'i' else _u32(a + b)))
+                        if op == '-': return (t, _f32(a - b) if t == 'f' else (_i32(a - b) if t == 'i' else _u32(a - b)))
+                        if op == '*': return (t, _f32(a * b) if t == 'f' else (_i32(a * b) if t == 'i' else _u32(a * b)))
+                        if op == '/':
+                            if b == 0: return None
+                            return (t, _f32(a / b) if t == 'f' else (_i32(int(a / b)) if t == 'i' else _u32(a // b)))
+                        if t == 'f': return None
+                        if op == '&': return (t, _i32(a & b) if t == 'i' else _u32(a & b))
+                        if op == '|': return (t, _i32(a | b) if t == 'i' else _u32(a | b))
+                        if op == '^': return (t, _i32(a ^ b) if t == 'i' else _u32(a ^ b))
+                        if op == '<<': return (t, _i32(a << (b & 31)) if t == 'i' else _u32(a << (b & 31)))
+                        if op == '>>': return (t, _i32(a >> (b & 31)) if t == 'i' else _u32(_u32(a) >> (b & 31)))
+    return None
+
+def fullscreen_tri(src):
+    """Whether a vertex shader's main0 deterministically produces a single clip-space triangle covering [-1, 1]^2 from gl_VertexIndex 0..2 (with baseVertex = 0, no attributes/uniforms/branches
+    affecting gl_Position, and no clip distances). Returns a bitmask (bit 0 = proven, bit 1 = CCW in NDC, bit 2 = 0 <= z/w <= 1 for GL main0, bit 3 = 0 <= z/w <= 1 for main0_z), or 0."""
+    if '[[vertex_id]]' not in src or 'clip_distance' in src or 'ClipDistance' in src: return 0
+    m = re.search(r'\bvertex\s+\w+\s+main0\s*\(.*?\)\s*\{', src, re.S)
+    if not m: return 0
+    i, d = m.end(), 1
+    while i < len(src) and d > 0:
+        if src[i] == '{': d += 1
+        elif src[i] == '}': d -= 1
+        i += 1
+    body = src[m.end():i - 1]
+    if body.count('return ') != 1: return 0
+    pts, z_gl, z_zero = [], True, True
+    for vid in (0, 1, 2):
+        env = {'out.gl_Position.x': ('f', 0.0), 'out.gl_Position.y': ('f', 0.0), 'out.gl_Position.z': ('f', 0.0), 'out.gl_Position.w': ('f', 1.0)}
+        z_raw, depth = 0.0, 0
+        for line in body.splitlines():
+            s = line.strip()
+            ob, cb = s.count('{'), s.count('}')
+            if depth > 0 or ob or cb:
+                for am in re.finditer(r'(\w+(?:\.\w+)*)\s*(?:[+\-*/&|^]|<<|>>)?=', s): env.pop(am.group(1), None)
+                depth += ob - cb
+                continue
+            if not s.endswith(';'): continue
+            s = s[:-1].strip()
+            if s == 'out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5)':
+                r = env.get('out.gl_Position.z')
+                if not r: return 0
+                z_raw = r[1]
+                env['out.gl_Position.z'] = ('f', _f32(z_raw * 0.5 + env['out.gl_Position.w'][1] * 0.5))
+                continue
+            am = re.match(r'(?:(?:const\s+)?(?:float|int|uint)\s+)?(out\.gl_Position\.[xyzw]|_\w+)\s*=\s*(.+)', s)
+            if not am:
+                if 'out.gl_Position' in s and '=' in s and not s.startswith('main0_out'): return 0
+                continue
+            lhs, rhs = am.group(1), am.group(2)
+            val = _eval_fs_expr(rhs, env, vid)
+            if val is None:
+                if lhs.startswith('out.gl_Position'): return 0
+                env.pop(lhs, None)
+            else:
+                env[lhs] = val
+                if lhs == 'out.gl_Position.z': z_raw = val[1]
+        px, py, pz, pw = env.get('out.gl_Position.x'), env.get('out.gl_Position.y'), env.get('out.gl_Position.z'), env.get('out.gl_Position.w')
+        if not (px and py and pz and pw) or not all(math.isfinite(v) for v in (px[1], py[1], pz[1], pw[1], z_raw)) or pw[1] <= 0.0: return 0
+        w = pw[1]
+        x, y = px[1] / w, py[1] / w
+        if not (math.isfinite(x) and math.isfinite(y)): return 0
+        pts.append((x, y))
+        if not (0.0 <= pz[1] / w <= 1.0): z_gl = False
+        if not (0.0 <= z_raw / w <= 1.0): z_zero = False
+    (x0, y0), (x1, y1), (x2, y2) = pts
+    area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if not math.isfinite(area2) or abs(area2) < 8.0 - 1e-4: return 0
+    sgn = 1.0 if area2 > 0 else -1.0
+    for cx, cy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
+        if min(((x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0)) * sgn,
+               ((x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1)) * sgn,
+               ((x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2)) * sgn) < -1e-5:
+            return 0
+    return 1 | (2 if area2 > 0 else 0) | (4 if z_gl else 0) | (8 if z_zero else 0)
+
+_POS_FLOAT_RE = re.compile(r'-?\d+\.\d*(?:e[+-]?\d+)?f?')
+_POS_ATTR_RE = re.compile(r'in\.(\w+)(?:\.([xyzw]))?')
+_POS_UBO_RE = re.compile(r'\(\*spvDescriptorSet0\.vp_c(\d+)\)\._m0\[(\d+)\](?:\.([xyzw])|\[([0-3])\])')
+
+def _parse_pos_expr(expr, env, attrs):
+    expr = expr.strip()
+    if expr in env: return env[expr]
+    if _POS_FLOAT_RE.fullmatch(expr): return ('const', _f32(float(expr.rstrip('f'))))
+    m = _POS_ATTR_RE.fullmatch(expr)
+    if m and m.group(1) in attrs:
+        loc, ty = attrs[m.group(1)]
+        if m.group(2) is not None: return ('attr', loc, 'xyzw'.index(m.group(2)))
+        if ty == 'float': return ('attr', loc, 0)
+        return None
+    m = _POS_UBO_RE.fullmatch(expr)
+    if m:
+        bank, vec = int(m.group(1)), int(m.group(2))
+        comp = 'xyzw'.index(m.group(3)) if m.group(3) else int(m.group(4))
+        off = vec * 16 + comp * 4
+        if 3 <= bank <= 18 and 0 <= off <= 65532: return ('ubo', bank - 3, off)
+        return None
+    if expr.startswith('(') and expr.endswith(')'):
+        d = 0
+        for c in expr[:-1]:
+            if c == '(': d += 1
+            elif c == ')': d -= 1
+            if d == 0: break
+        else:
+            return _parse_pos_expr(expr[1:-1], env, attrs)
+    for ops in (('+', '-'), ('*',)):
+        d = 0
+        for i in range(len(expr) - 1, 0, -1):
+            c = expr[i]
+            if c == ')': d += 1
+            elif c == '(': d -= 1
+            elif d == 0 and expr[i] in ops and expr[i - 1] == ' ' and i + 1 < len(expr) and expr[i + 1] == ' ':
+                L = _parse_pos_expr(expr[:i], env, attrs)
+                R = _parse_pos_expr(expr[i + 1:], env, attrs)
+                if not L or not R: return None
+                op = expr[i]
+                if L[0] == 'const' and R[0] == 'const':
+                    return ('const', _f32(L[1] + R[1] if op == '+' else L[1] - R[1] if op == '-' else L[1] * R[1]))
+                if op == '+' and L == ('const', 0.0): return R
+                if op in ('+', '-') and R == ('const', 0.0): return L
+                if op == '*' and L == ('const', 1.0): return R
+                if op == '*' and R == ('const', 1.0): return L
+                return (op, L, R)
+    if expr.startswith('-'):
+        inner = _parse_pos_expr(expr[1:], env, attrs)
+        if not inner: return None
+        if inner[0] == 'const': return ('const', _f32(-inner[1]))
+        if inner[0] == 'neg': return inner[1]
+        return ('neg', inner)
+    if expr.startswith('fma(') and expr.endswith(')'):
+        args, cur, d = [], [], 0
+        for c in expr[4:-1]:
+            if c == ',' and d == 0: args.append(''.join(cur)); cur = []
+            else:
+                if c == '(': d += 1
+                elif c == ')': d -= 1
+                cur.append(c)
+        args.append(''.join(cur))
+        if len(args) == 3:
+            rs = [_parse_pos_expr(a, env, attrs) for a in args]
+            if all(rs):
+                if all(r[0] == 'const' for r in rs): return ('const', _f32(rs[0][1] * rs[1][1] + rs[2][1]))
+                return ('fma', rs[0], rs[1], rs[2])
+    return None
+
+def _pos_expr_attrs(node, out):
+    if node[0] == 'attr': out.add(node[1])
+    elif node[0] == 'neg': _pos_expr_attrs(node[1], out)
+    elif node[0] in ('+', '-', '*'): _pos_expr_attrs(node[1], out); _pos_expr_attrs(node[2], out)
+    elif node[0] == 'fma': _pos_expr_attrs(node[1], out); _pos_expr_attrs(node[2], out); _pos_expr_attrs(node[3], out)
+
+def _compile_pos_rpn(node, ops, depth):
+    if len(ops) >= 16: return None
+    tag = node[0]
+    if tag == 'const':
+        if depth + 1 > 8 or not math.isfinite(node[1]): return None
+        ops.append(['c', node[1]]); return depth + 1
+    if tag == 'attr':
+        if depth + 1 > 8: return None
+        ops.append(['a', node[2]]); return depth + 1
+    if tag == 'ubo':
+        if depth + 1 > 8: return None
+        ops.append(['u', node[1], node[2]]); return depth + 1
+    if tag == 'neg':
+        d = _compile_pos_rpn(node[1], ops, depth)
+        if d is None or len(ops) >= 16: return None
+        ops.append(['n']); return d
+    if tag in ('+', '-', '*'):
+        d = _compile_pos_rpn(node[1], ops, depth)
+        if d is None: return None
+        d = _compile_pos_rpn(node[2], ops, d)
+        if d is None or len(ops) >= 16: return None
+        ops.append([tag]); return d - 1
+    if tag == 'fma':
+        d = _compile_pos_rpn(node[1], ops, depth)
+        if d is None: return None
+        d = _compile_pos_rpn(node[2], ops, d)
+        if d is None: return None
+        d = _compile_pos_rpn(node[3], ops, d)
+        if d is None or len(ops) >= 16: return None
+        ops.append(['f']); return d - 2
+    return None
+
+def pos_expr(src):
+    """Compact symbolic RPN for gl_Position.{x,y,z,w} when a vertex shader's main0 computes clip position purely from one float stage_in attribute, constants, and vertex UBOs
+    (no branches affecting gl_Position, no clip distances). Used by nvn_mtl.m pass_first_draw_cover_mask to prove fullscreen coverage for stage-in/indexed post-processing passes
+    (e.g. Unreal Engine's FScreenRectangleVertexShader / FScreenPassVS)."""
+    if 'clip_distance' in src or 'ClipDistance' in src: return None
+    m = re.search(r'\bvertex\s+\w+\s+main0\s*\(.*?\)\s*\{', src, re.S)
+    if not m: return None
+    i, d = m.end(), 1
+    while i < len(src) and d > 0:
+        if src[i] == '{': d += 1
+        elif src[i] == '}': d -= 1
+        i += 1
+    body = src[m.end():i - 1]
+    if body.count('return ') != 1 or not body.rstrip().endswith('return out;'): return None
+    attrs = {am.group(2): (int(am.group(3)), am.group(1)) for am in attributes(src) if am.group(1).startswith('float') and int(am.group(3)) < 16}
+    if not attrs: return None
+    env = {'out.gl_Position.x': ('const', 0.0), 'out.gl_Position.y': ('const', 0.0), 'out.gl_Position.z': ('const', 0.0), 'out.gl_Position.w': ('const', 1.0)}
+    z_remap, depth = 0, 0
+    for line in body.splitlines():
+        s = line.strip()
+        ob, cb = s.count('{'), s.count('}')
+        if depth > 0 or ob or cb:
+            if 'out.gl_Position' in s and '=' in s: return None
+            for am in re.finditer(r'(\w+(?:\.\w+)*)\s*(?:[+\-*/&|^]|<<|>>)?=', s): env.pop(am.group(1), None)
+            depth += ob - cb
+            continue
+        if not s.endswith(';'): continue
+        s = s[:-1].strip()
+        if s == 'out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5)':
+            z_remap = 1
+            continue
+        am = re.match(r'(?:(?:const\s+)?float\s+)?(out\.gl_Position\.[xyzw]|_\w+)\s*=\s*(.+)', s)
+        if not am:
+            if 'out.gl_Position' in s and '=' in s and not s.startswith('main0_out'): return None
+            continue
+        lhs, rhs = am.group(1), am.group(2)
+        node = _parse_pos_expr(rhs, env, attrs)
+        if node is None:
+            if lhs.startswith('out.gl_Position'): return None
+            env.pop(lhs, None)
+        else:
+            env[lhs] = node
+            if lhs == 'out.gl_Position.z': z_remap = 0
+    comps = [env.get(f'out.gl_Position.{c}') for c in 'xyzw']
+    if not all(comps): return None
+    used_attrs = set()
+    for node in comps: _pos_expr_attrs(node, used_attrs)
+    if len(used_attrs) != 1: return None
+    attr_loc = next(iter(used_attrs))
+    compiled = []
+    for node in comps:
+        ops = []
+        if _compile_pos_rpn(node, ops, 0) != 1: return None
+        compiled.append(ops)
+    return {'attr': attr_loc, 'z_remap': z_remap, 'ops': compiled}
+
 def raster_facts(stage, src):
     """Static facts needed for the runtime proof that the load can be skipped (full-coverage first draw) (nvn_mtl.m first_draw_covers):
         Vertex: whether position x / y / z are taken unchanged from the .x / .y / .z of one and the same vertex attribute (w is the constant 1 or the same attribute's .w), with no branches and no clip distances in the main function - if so, pos_attr = attribute slot;
@@ -64,12 +388,18 @@ def raster_facts(stage, src):
         out = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
         mem = out.group(1) if out else ''
         return {'discard': int('discard_fragment' in src), 'sample_mask': int('sample_mask' in mem), 'primitive_id': int('[[primitive_id]]' in src),
+                'early_z': int(bool(re.search(r'^\s*\[\[\s*early_fragment_tests\s*\]\]\s+fragment\b', src, re.M))),
+                'writes_depth': int(bool(re.search(r'\[\[\s*depth\(', src))),
                 'colors': sorted({int(x) for x in re.findall(r'\[\[color\((\d+)\)\]\]', mem)}),
                 # the colour outputs main0 declares float, unsigned and signed (bitmaps): a pipeline whose target takes another class takes the typed-output entry point (nvn_mtl.m pso_desc)
                 **{k: sum(1 << int(c) for ty, c in re.findall(r'^\s*(\w+)\s+\w+\s*\[\[color\((\d+)\)[^\]]*\]\];', mem, re.M) if ty.startswith(p))
                    for k, p in (('float_colors', ('float', 'half')), ('uint_colors', ('uint',)), ('sint_colors', ('int',)))}}
     if stage != 'vs': return {}
     scr: dict[str, object] = {'screen': dmsh_fetch.screen_varyings(src)}   # clip → screen varyings (dmsh_fetch.py): the vertex side of a projective sample's tile read
+    ft = fullscreen_tri(src)
+    if ft: scr['fs_tri'] = ft
+    pe = pos_expr(src)
+    if pe: scr['pos_expr'] = pe
     body = re.search(r'\bvertex\s+\w+\s+\w+\s*\(.*?\)\s*\{(.*)\}\s*$', src, re.S)   # the main function is the last function in the file
     if body and far_plane(body.group(1)): scr['far'] = 1
     if not body or re.search(r'\b(if|for|while|switch|do)\b|clip_distance|ClipDistance', body.group(1)): return {'pos_attr': -1, **scr}
@@ -143,20 +473,30 @@ def decode_ubo_tex(name):
     return (tb - 3, o0 * 4), (('id', o1) if ty == 3 else ('c2', o1 * 4) if ty and sb == 2 else (sb - 3, o1 * 4) if ty else (tb - 3, o0 * 4))
 
 def decode_ubo_samp_id(name):
-    """Handle type 2 (Ryujinx's SeparateSamplerId: the shader ORs the texture word with a second word shifted left by 20) with the texture in the driver table c2 and the second word, the sampler ID
-    itself, in the game's own uniform buffer (its bank the high 16 bits of slots, less one). The Witcher 3: fp_t_cb720898_2000005A, texture at c2 word 0x5A, sampler ID at c[10] word 0.
-    Returns the sampler word's (uniform slot, byte offset), or None. A texture in a uniform buffer with such a sampler, and arrays of them (the handle tables, nvn_mtl.m htab_snap), are
-    not decoded: no game is known to have one"""
+    """Scalar handle type 2 (Ryujinx's SeparateSamplerId): texture word OR (sampler ID << 20).
+
+    Return the texture's (uniform slot, byte offset), or None for a texture in c2,
+    followed by the sampler ID's (uniform slot, byte offset).
+    """
     m = re.fullmatch(r'[a-z]+_t\w*?_cb(\d+)_([0-9A-F]+)', name)
     if not m: return None
     slots, h = int(m.group(1)), int(m.group(2), 16)
-    sb = (slots >> 16) - 1
-    return (sb - 3, ((h >> 14) & 0x3fff) * 4) if h >> 28 == 2 and slots & 0xffff == 2 and 3 <= sb <= 16 else None
+    tb, sb = slots & 0xffff, (slots >> 16) - 1
+    if h >> 28 != 2 or not 2 <= tb <= 16 or not 3 <= sb <= 16: return None
+    texture = (tb - 3, (h & 0x3fff) * 4) if tb != 2 else None
+    return texture, (sb - 3, ((h >> 14) & 0x3fff) * 4)
 
 def decode_ubo_img(name):
     """An image whose handle the game keeps in its own uniform buffer (<stage>_i_cb<n>_<word>_<format>: Unreal Engine 5.4 on the Switch 2 keeps every image in c[3]). Returns (uniform slot, byte offset)"""
     m = re.match(r'[a-z]+_i\w*?_cb(\d+)_([0-9A-F]+)', name)
     return (int(m.group(1)) - 3, int(m.group(2), 16) * 4) if m and 3 <= int(m.group(1)) <= 16 else None
+
+def decode_push_img(name):
+    """An image whose handle the game pushed into NVN2 push constants (<stage>_i_cb24_<word>_<format>: Capcom RE Engine Switch 2 compute shaders). Returns byte offset in c[24]"""
+    m = re.match(r'[a-z]+_i\w*?_cb(\d+)_([0-9A-F]+)', name)
+    if not m or int(m.group(1)) != abi.PUSH_BANK: return None
+    off = int(m.group(2), 16) * 4
+    return off if off + 4 <= abi.PUSH_BLOCKS * abi.PUSH_SIZE else None
 
 def buffer_image_bias(name, res):
     """A buffer image's or buffer texture's index in the offset table (dmsh_abi.h DMSH_TBIAS_BANK), which the translator gives it as "tbx" (TranslationFlags.MetalBufferImageBias),
@@ -190,6 +530,23 @@ def pool_fallback(name):
     """Ryujinx's array for a handle it traced to no slot: <stage>_<t|s|i...>_cb0_40000000, an image's with a trailing format suffix (cp_i3d_cb0_40000000_)"""
     return re.fullmatch(r'\w+?_cb0_4000000[01](?:_\w*)?', name) is not None
 
+
+def c2_slot_array(name, ty, res):
+    """A non-pooled fallback array (<stage>_<tb|s>_cb0_40000000, array<element, n> with n <= 32) whose handle the translator proved comes solely from c2's tables within slots 0..31
+    (BindlessElimination.IsC2SlotHandle → Program.cs c2_slots). Returns KIND_SAMP_C2D or KIND_TEX_C2D, or None when unproven."""
+    if not name.endswith('_cb0_40000000'): return None
+    m = re.fullmatch(r'array<(.+), (\d+)>', ty)
+    if not m: return None
+    el, n = m.group(1), int(m.group(2))
+    if not 1 <= n <= 32: return None
+    if el == 'sampler': want_samp = True
+    elif el.startswith('texture_buffer'): want_samp = False
+    else: return None
+    if any(t.get('cbuf_slot') == 0 and t.get('handle') == 0x40000000 and t.get('array') == n and t.get('c2_slots') is True and ((t.get('type') == 0) == want_samp)
+           for t in res.get('textures', ())):
+        return abi.KIND_SAMP_C2D if want_samp else abi.KIND_TEX_C2D
+    return None
+
 def pool_row_fetch(name):
     return name.endswith('_cb0_40000001')
 
@@ -208,14 +565,19 @@ POOL_MIN = 33   # arrays at least this long are pools: Program.cs sizes Ryujinx'
 
 # The test is a plain load: an atomic one, even relaxed, goes to the shared cache every time, and the reads of a pass name a few IDs, so its pixels queue on the same word.
 # A 1536x864 pass of 16 marks a pixel over 16 IDs: 2.60 ms atomic, 0.34 plain, 0.18 with no mark (Apple M6). A stale 0 costs an OR that changes nothing; a bit only goes
-# from 0 to 1 while a submission runs, as the host clears one (pool_seen_clear) only for an ID registered anew, which work committed after it reads
-POOL_MARK = """template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark(constant P* p, uint i)
-{
-    device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);
-    uint b = 1u << (i & 31u);
-    if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);
+# from 0 to 1 while a submission runs, as the host clears one (pool_seen_clear) only for an ID registered anew, which work committed after it reads.
+# Specializing dm_pool_mark_off = true (DMSH_POOL_MARK_FC, nvn_mtl.m FN_OFF_POOL_MARK) compiles out the bitmap read and atomic store when no deferred/evicted/stand-in entries
+# or usage probe need marks, restoring Apple Silicon TBDR hidden surface removal and hardware early-Z rejection on fragment shaders and removing the mark load in every stage.
+POOL_MARK = f"""constant bool dm_pool_mark_off [[function_constant({abi.POOL_MARK_FC})]];
+template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark(constant P* p, uint i)
+{{
+    if (!is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off) {{
+        device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);
+        uint b = 1u << (i & 31u);
+        if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);
+    }}
     return i;
-}
+}}
 
 """
 
@@ -246,6 +608,21 @@ def _buffer_pool_operation(src, start, base, index, row_fetch=False):
         val, coord = src[first:split[0]].strip(), src[split[0] + 1:end - 1].strip()
         out = f'dm_buffer_write({base}, {index}, {val}, {coord})'
     return end, out
+
+
+_NEXT_CHAR = re.compile(r'\s*(.)')
+_OPEN_BRACKET = re.compile(r'\s*\[')
+
+
+def _member_prefix(code, at):
+    """Where the `a.b.` before code[at] begins: what re.search(r'([\\w.]+)\\.$', code[:at]) found, without scanning
+    the whole prefix for each use (quadratic on large ray-tracing MSL); at when there is none."""
+    if at < 2 or code[at - 1] != '.':
+        return at
+    start = at - 1
+    while start and (code[start - 1] == '.' or code[start - 1] == '_' or code[start - 1].isalnum()):
+        start -= 1
+    return start if start < at - 1 else at
 
 
 def _callable_pool_arrays(src, pools):
@@ -282,12 +659,12 @@ def _callable_pool_arrays(src, pools):
     for match in re.finditer(r'\b(\w+)\s*\(', code):
         if match.group(1) in ('if', 'for', 'while', 'switch', 'sizeof', 'alignof'): continue
         end = closing(match.end() - 1, '(', ')')
-        following = re.match(r'\s*(.)', code[end + 1:])
+        following = _NEXT_CHAR.match(code, end + 1)
         definition = following is not None and following.group(1) == '{'
         args = arguments(match.end(), end, types=definition)
         call = {'name': match.group(1), 'args': args}
         if definition and following is not None:
-            call['body'] = end + following.end()
+            call['body'] = following.end() - 1
             call['body_end'] = closing(call['body'], '{', '}')
             call['pools'] = {}
             definitions.setdefault(call['name'], []).append(call)
@@ -329,29 +706,40 @@ def _callable_pool_arrays(src, pools):
                 allowed.append((start, end))
 
     for name, (_, _, marked) in pools.items():
+        # The ranges allowed so far, sorted, with the furthest end up to each start; this name's own uses add ranges in order
+        ranges = sorted(allowed)
+        starts = [a for a, _ in ranges]
+        reach = list(itertools.accumulate((b for _, b in ranges), max))
+        own = -1
         for match in re.finditer(r'\b' + re.escape(name) + r'\b', code):
-            if any(a <= match.start() < b for a, b in allowed): continue
-            prefix = re.search(r'([\w.]+)\.$', code[:match.start()])
-            start = prefix.start() if prefix else match.start()
+            at = match.start()
+            i = bisect.bisect_right(starts, at) - 1
+            if at < own or i >= 0 and reach[i] > at: continue
+            start = _member_prefix(code, at)
             end = match.end()
-            bracket = re.match(r'\s*\[', code[end:])
+            bracket = _OPEN_BRACKET.match(code, end)
             if not bracket or not source_pool(start, end, name):
                 raise ValueError(f'{name}: unsupported callable pool use or alias')
-            if code[:start].rstrip().endswith('&'):
+            before = start
+            while before and code[before - 1].isspace(): before -= 1
+            if before and code[before - 1] == '&':
                 raise ValueError(f'{name}: taking a pool element address is unsupported')
-            left = end + bracket.end() - 1
+            left = bracket.end() - 1
             right = closing(left, '[', ']')
             base = src[start:end]
             index = f'min(uint({src[left + 1:right]}), {base}->n)'
             use = f'dm_pool_mark({base}, {index})' if marked else index
             edits.append((start, right + 1, f'(&{base}->e[0])[{use}]'))
             allowed.append((start, right + 1))
+            own = max(own, right + 1)
 
     edits.sort()
     if any(a[1] > b[0] for a, b in zip(edits, edits[1:])):
         raise ValueError('pool callable: overlapping uses are unsupported')
-    for start, end, replacement in reversed(edits): src = src[:start] + replacement + src[end:]
-    return src
+    pieces, at = [], 0
+    for start, end, replacement in edits:
+        pieces += (src[at:start], replacement); at = end
+    return ''.join(pieces) + src[at:]
 
 BUFFER_POOL_READ = """template<typename P> static inline __attribute__((always_inline)) auto dm_buffer_read(constant P* p, uint i, uint c)
 {
@@ -381,13 +769,26 @@ template<typename P> static inline __attribute__((always_inline)) uint dm_buffer
 
 ROW_POOL_READ = """template<typename P> static inline __attribute__((always_inline)) auto dm_pool_read_1d(constant P* p, uint i, uint2 xy, uint lod)
 {
+    constant auto* r = p->rows;
+    using R = decltype((&r->e[0])[0].read(xy, lod));
     constant auto* b = p->buffers;
     uint lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(b) + b->bias)[i];
     if (lead != uint(-1)) {
         uint c = xy.x | (xy.y << 14);
-        return (&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1));
+        return as_type<R>((&b->e[0])[dm_pool_mark(b, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
     }
-    constant auto* r = p->rows;
+    constant auto* ub = p->ubuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(ub) + ub->bias)[i];
+    if (lead != uint(-1)) {
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&ub->e[0])[dm_pool_mark(ub, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
+    }
+    constant auto* sb = p->sbuffers;
+    lead = reinterpret_cast<constant uint*>(reinterpret_cast<constant uchar*>(sb) + sb->bias)[i];
+    if (lead != uint(-1)) {
+        uint c = xy.x | (xy.y << 14);
+        return as_type<R>((&sb->e[0])[dm_pool_mark(sb, i)].read(c <= uint(-1) - lead ? c + lead : uint(-1)));
+    }
     return (&r->e[0])[dm_pool_mark(r, i)].read(xy, lod);
 }
 
@@ -398,6 +799,14 @@ _POOL_WRITES = re.compile(r'\[\[\s*depth\(|\[\[\s*sample_mask\s*\]\]|\[\[\s*sten
                           r'\.write\(|\bdm_buffer_write\b|\batomic_\w+_explicit\b|\.atomic_\w+\(|^\s*device\s', re.M)
 _ARRAY_DEVICE_ACCESSOR = re.compile(
     r'^ +device T& operator \[\] \(size_t pos\) device\n *\{\n *return elements\[pos\];\n *\}', re.M)
+
+
+def fragment_stores(src):
+    """True when a fragment shader writes memory of its own (an image, a buffer, an atomic) or exports depth, coverage or stencil: what must not happen for a fragment the depth
+    test hides, so such a shader is tested before it runs whenever the game asks for that (dmsh_build.py early_killer). The host's texture read tracking is not counted"""
+    own = src.replace(POOL_MARK, '').replace(BUFFER_POOL_READ, '').replace(ROW_POOL_READ, '')
+    own = _ARRAY_DEVICE_ACCESSOR.sub('', own)
+    return bool(_POOL_WRITES.search(own) or re.search(r'\bdevice\b', re.sub(r'\bconst\s+device\b', '', own)))
 
 
 def pool_early_variant(src):
@@ -434,9 +843,11 @@ def pool_arrays(src):
     def to_pointer(m):
         if int(m.group(3)) < POOL_MIN or not (pool_fallback(m.group(4)) or decode_ubo_tex(m.group(4).removesuffix('Smplr'))): return m.group(0)
         if pool_image(m.group(4)) and not pool_fallback(m.group(4)): raise ValueError(f'{m.group(4)}: a table of images from a uniform buffer')
-        # element, length, marked (a texture pool's reads; an image pool's are not: the host fills it with every image-flagged texture, nvn_mtl.m img_pool_gpu)
+        # element, length, marked (texture pools and writable non-buffer image pools: image pool marks track GPU writes to compressed-alias textures without copying every unrelated dispatch)
         name = m.group(4)
-        pools[name] = (m.group(2), int(m.group(3)), m.group(2) != 'sampler' and not pool_image(name) and pool_fallback(name) and not pool_row_fetch(name))
+        el_ty = m.group(2)
+        is_rw_img = pool_image(name) and ('access::write' in el_ty or 'access::read_write' in el_ty) and 'texture_buffer<' not in el_ty
+        pools[name] = (el_ty, int(m.group(3)), ((el_ty != 'sampler' and not pool_image(name)) or is_rw_img) and pool_fallback(name) and not pool_row_fetch(name))
         return f'{m.group(1)}constant spvPool_{m.group(4)}* {m.group(4)} [[id('
     members = re.sub(r'^(\s*)array<(.+), (\d+)> (\w+) \[\[id\(', to_pointer, body.group(1), flags=re.M)
     if not pools: return src
@@ -461,8 +872,10 @@ def pool_arrays(src):
             if not element:
                 raise ValueError(f'{nm}: unexpected wrapped 1D texture type {el}')
             structs += f'struct spvPoolRows_{nm}\n{{\n    uint n;\n    ulong seen;\n    array<{el}, 1> e;\n}};\n\n'
-            structs += f'struct spvPoolBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<{element[1]}>, 1> e;\n}};\n\n'
-            structs += f'struct spvPool_{nm}\n{{\n    uint n;\n    constant spvPoolRows_{nm}* rows;\n    constant spvPoolBuffers_{nm}* buffers;\n}};\n\n'
+            structs += f'struct spvPoolBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<float>, 1> e;\n}};\n\n'
+            structs += f'struct spvPoolUBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<uint>, 1> e;\n}};\n\n'
+            structs += f'struct spvPoolSBuffers_{nm}\n{{\n    uint n;\n    uint bias;\n    ulong seen;\n    array<texture_buffer<int>, 1> e;\n}};\n\n'
+            structs += f'struct spvPool_{nm}\n{{\n    uint n;\n    constant spvPoolRows_{nm}* rows;\n    constant spvPoolBuffers_{nm}* buffers;\n    constant spvPoolUBuffers_{nm}* ubuffers;\n    constant spvPoolSBuffers_{nm}* sbuffers;\n}};\n\n'
         else:
             bias = '    uint bias;\n' if 'texture_buffer<' in el else ''
             structs += f'struct spvPool_{nm}\n{{\n    uint n;\n{bias}    ulong seen;\n    array<{el}, 1> e;\n}};\n\n'
@@ -535,6 +948,7 @@ def reflect(key, stage, msl, res):
                 if any(msl.startswith('.atomic_', pool_index_end(msl, a.end(), nm)) for a in accesses):
                     e.update(atomic=True, rw=True)
         elif nm == abi.TEX_QUERY_MEMBER: e.update(kind=abi.KIND_TEX_QUERY)
+        elif nm.startswith(abi.TEX_META_PREFIX) and nm[len(abi.TEX_META_PREFIX):].isdigit(): e.update(kind=abi.KIND_TEX_META, reg=int(nm[len(abi.TEX_META_PREFIX):]))
         elif nm == 'support_buffer': e.update(kind=abi.KIND_SUPPORT)
         elif c := re.fullmatch(r'[a-z]+_c(\d+)', nm):
             n = int(c.group(1))
@@ -546,8 +960,17 @@ def reflect(key, stage, msl, res):
             else: e.update(kind=abi.KIND_C1 if n == 1 else abi.KIND_DRVCB, bank=n)
         elif sb := re.fullmatch(r'[a-z]+_s(\d+)', nm):
             e.update(kind=abi.KIND_SBUF, index=int(sb.group(1)))
-        elif ty == 'sampler' and nm.endswith('Smplr') and (si := decode_ubo_samp_id(nm[:-5])):   # a sampler ID itself in a uniform buffer word (handle type 2): the replay shifts it into a handle
-            e.update(kind=abi.KIND_SAMP_UBO, reg=si[0], off=si[1], raw_id=True)
+        elif acc := re.fullmatch(r'[a-z]+_as_(\d+)', nm):
+            e.update(kind=abi.KIND_AS, reg=int(acc.group(1)))
+        elif not ty.startswith('array<') and (sep := decode_ubo_samp_id(nm.removesuffix('Smplr'))) and (ty == 'sampler' or sep[0] is not None):
+            texture, sampler = sep
+            if ty == 'sampler':
+                e.update(kind=abi.KIND_SAMP_UBO, reg=sampler[0], off=sampler[1], raw_id=True)
+                if texture is not None: e.update(sreg=texture[0], soff=texture[1])
+            elif texture is not None:
+                kind = abi.KIND_TBUF_UBO if 'texture_buffer' in ty else abi.KIND_TEX_UBO
+                e.update(kind=kind, reg=texture[0], off=texture[1], sreg=sampler[0], soff=sampler[1], raw_id=True)
+                if kind == abi.KIND_TBUF_UBO and (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x
         elif u := decode_ubo_tex(nm[:-5] if nm.endswith('Smplr') else nm):   # bindless: the handle is in a uniform buffer (reg = uniform slot, off = byte offset)
             ut, us = u
             other = () if us[0] in ('id', 'c2') or us == ut else (ut, us)   # handle type 1: the word of the other half, which the host ORs in (the compiler puts texture and sampler words in either order)
@@ -561,16 +984,29 @@ def reflect(key, stage, msl, res):
             e.update(kind=abi.KIND_IMG_UBO, reg=decode_ubo_img(nm)[0], off=decode_ubo_img(nm)[1])   # pyright: ignore[reportOptionalSubscript]  (not None: tested above)
             if (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # as KIND_IMG below
             if has_word(msl, nm + '.atomic_'): e['atomic'] = True   # as KIND_IMG below
+        elif (po := decode_push_img(nm)) is not None:
+            e.update(kind=abi.KIND_IMG_PUSH, off=po)
+            if (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # as KIND_IMG below
+            if has_word(msl, nm + '.atomic_'): e['atomic'] = True   # as KIND_IMG below
+        elif c2d := c2_slot_array(nm, ty, res):   # proven c2-only dynamic slot array (BindlessElimination.IsC2SlotHandle)
+            e.update(kind=c2d)
+            if c2d == abi.KIND_TEX_C2D and 'texture_buffer' in ty and (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x
         elif c2_array(nm, ty) is not None:   # an array of the driver table's handles (c2_array): the replay fills element k from the slot whose c2 word is at off + 8k
             off, soff = c2_array(nm, ty)   # pyright: ignore[reportGeneralTypeIssues]  (not None: tested above)
             e.update(kind=abi.KIND_SAMP_C2A if nm.endswith('Smplr') else abi.KIND_TEX_C2A, off=off, **({'soff': soff} if soff is not None else {}))
             if not nm.endswith('Smplr') and 'texture_buffer' in ty and (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # an array of buffer textures: its first entry
         elif nm.endswith('Smplr'):   # handle type 0 = texture and sampler combined in one handle: the sampler index is taken from the high bits of that texture slot's handle
-            t, s, ty = decode_tex(nm[:-5]); e.update(  # pyright: ignore[reportGeneralTypeIssues]  (a sampler whose name does not decode stops the shader here)
-                kind=abi.KIND_SAMP_ID, reg=const_sampler(nm[:-5])) if ty == 3 else e.update(kind=abi.KIND_SAMP, reg=s) if ty else e.update(kind=abi.KIND_SAMP_TEX, reg=t)
+            t, s, handle_type = decode_tex(nm[:-5])  # pyright: ignore[reportGeneralTypeIssues]  (a sampler whose name does not decode stops the shader here)
+            if handle_type == 3: e.update(kind=abi.KIND_SAMP_ID, reg=const_sampler(nm[:-5]))
+            elif handle_type or (t is None and s is not None and s < abi.C2_SEP_SLOTS): e.update(kind=abi.KIND_SAMP, reg=s)
+            else: e.update(kind=abi.KIND_SAMP_TEX, reg=t)
         else:
             d = decode_tex(nm)
             if not d: e.update(kind=abi.KIND_UNKNOWN)
+            elif d[0] is None and d[1] is not None and d[1] < abi.C2_SEP_SLOTS and d[2] == 0 and ty.startswith(('texture', 'depth')):
+                # Frostpunk's SMAA TEX/TEXS instructions read a whole handle from c2's sampler table.
+                # Use that word's texture ID, including ID zero, through the driver-table binding path.
+                e.update(kind=abi.KIND_TEX_C2A, off=SAMP_BASE + abi.C2_ROW * d[1])
             else: e.update(kind=abi.KIND_IMG if re.match(r'[a-z]+_i', nm) else (abi.KIND_TBUF if 'texture_buffer' in ty else abi.KIND_TEX), reg=d[0])
             # native texture atomics (dmsh_atomic.py): Metal allows them only on an R32Uint / R32Sint texture made with the shader-atomic usage, which the host checks for this slot
             if e.get('kind') == abi.KIND_IMG and has_word(msl, nm + '.atomic_'): e['atomic'] = True
@@ -579,7 +1015,7 @@ def reflect(key, stage, msl, res):
             if e.get('kind') == abi.KIND_TEX and e.get('reg') in res.get('fetch1d', ()):
                 e['fetch1d'] = True
                 if has_word(msl, nm + '.get_width('): e['fetch1d_size'] = True   # also size-queried: a texture buffer of more than 16384 elements reports 16384 there
-        if e.get('kind') in (abi.KIND_TEX, abi.KIND_TEX_UBO, abi.KIND_TEX_C2A):
+        if e.get('kind') in (abi.KIND_TEX, abi.KIND_TEX_UBO, abi.KIND_TEX_C2A, abi.KIND_TEX_C2D):
             if (x := buffer_image_bias(nm, res)) is not None and any(t.get('row_bias') and t.get('tbx') == x for t in res.get('textures', ())):
                 e['tbx'] = x
                 e['fetch1d'] = True
@@ -627,7 +1063,7 @@ def gptr_sites(stage, res):
     if sorted(sites) != list(range(len(sites))) or len(sites) > abi.GPTR_MAX: raise ValueError(f'gptr sites {sorted(sites)} are not 0..n-1 within {abi.GPTR_MAX}')
     return [sites[k] for k in range(len(sites)) if sites[k][0] >= 0]
 
-DRV_FILL = {0: [(b, b + abi.C0_ROW * abi.C0_SSBO_SLOTS) for k, b in sorted(SSBO.items(), key=lambda kv: kv[1]) if k not in ('ts', 'ms')],   # c0: storage buffer address tables (vertex / compute / geometry / pixel; a task or mesh stage's: unfillable())
+DRV_FILL = {0: sorted({(b, b + abi.C0_ROW * abi.C0_SSBO_SLOTS) for k, b in SSBO.items() if k not in ('ts', 'ms')}),   # c0: storage buffer address tables (vertex / domain & compute / geometry / pixel; a task or mesh stage's: unfillable())
             2: [(TEX_BASE, SEPTEX_BASE), (IMG_BASE, IMG_BASE + abi.C2_ROW * IMG_SLOTS), (SEPTEX_BASE, SAMP_BASE), (SAMP_BASE, SAMP_BASE + abi.C2_ROW * abi.C2_SEP_SLOTS)]}   # c2: the handle tables above, all filled by the replay layer
 
 INDEX_BUILTINS = {'gl_SampleID': (0, abi.C0_SAMPLE_BYTES - 1)}   # a computed index's inputs known to be bounded: the sample index, below the sample count (at most the table's bytes)

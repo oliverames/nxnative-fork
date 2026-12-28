@@ -26,6 +26,9 @@ static int fail_stage_write_after, stage_write_seen, stage_write_fd = -1, fail_s
 static int fail_start_clone, fail_start_publish;
 static const char *fail_xattr_suffix;
 static int fail_xattr_errno;
+static const char *fail_bundle_suffix;
+static int fail_bundle_open, fail_bundle_eof_eio;
+static size_t fail_bundle_read_at = (size_t)-1;
 static int closes, metadata_fd;
 static _Atomic int renames, unlinks;
 static FILE *metadata;
@@ -36,12 +39,52 @@ static int race_need, race_arrived, race_hold_ms;
 static void (*race_before_store)(void);
 static _Atomic int rename_in_flight, rename_overlap;
 
+static int ends(const char *s, const char *suffix);
+typedef struct {
+    int fd;
+    size_t pos;
+    size_t fail_at;
+    int fail_eof;
+} fault_stream;
+static int fault_stream_read(void *cookie, char *buf, int n) {
+    fault_stream *fs = cookie;
+    if (fs->fail_at != (size_t)-1) {
+        if (fs->pos >= fs->fail_at) { errno = EIO; return -1; }
+        size_t allow = fs->fail_at - fs->pos;
+        if ((size_t)n > allow) n = (int)allow;
+    }
+    ssize_t k = read(fs->fd, buf, (size_t)n);
+    if (k < 0) return -1;
+    if (k == 0 && fs->fail_eof) { errno = EIO; return -1; }
+    fs->pos += (size_t)k;
+    return (int)k;
+}
+static int fault_stream_close(void *cookie) {
+    fault_stream *fs = cookie;
+    int r = close(fs->fd);
+    free(fs);
+    return r;
+}
+
 static FILE *test_fopen(const char *path, const char *mode) {
     if (track_metadata && !strcmp(mode, "w")) {
         if (fail_open) { errno = EACCES; return NULL; }
         metadata = fopen(path, mode);
         if (metadata) metadata_fd = fileno(metadata);
         return metadata;
+    }
+    if (fail_bundle_suffix && !strcmp(mode, "rb") && ends(path, fail_bundle_suffix)) {
+        if (fail_bundle_open) { errno = EIO; return NULL; }
+        if (fail_bundle_read_at != (size_t)-1 || fail_bundle_eof_eio) {
+            int fd = open(path, O_RDONLY);
+            if (fd < 0) return NULL;
+            fault_stream *fs = malloc(sizeof *fs);
+            if (!fs) { close(fd); errno = ENOMEM; return NULL; }
+            fs->fd = fd; fs->pos = 0; fs->fail_at = fail_bundle_read_at; fs->fail_eof = fail_bundle_eof_eio;
+            FILE *sf = funopen(fs, fault_stream_read, NULL, NULL, fault_stream_close);
+            if (!sf) { close(fd); free(fs); return NULL; }
+            return sf;
+        }
     }
     return fopen(path, mode);
 }
@@ -144,9 +187,13 @@ static ssize_t test_getxattr(const char *path, const char *name, void *value, si
     if (fail_xattr_suffix && ends(path, fail_xattr_suffix)) { errno = fail_xattr_errno; return -1; }
     return getxattr(path, name, value, size, position, options);
 }
+static const char *fail_snap_clone_suffix;
 static int test_clonefile(const char *src, const char *dst, uint32_t flags) {
     if (fail_start_clone && strstr(dst, "/.start-stage.")) {
         fail_start_clone = 0; errno = ENOSPC; return -1;
+    }
+    if (fail_snap_clone_suffix && ends(dst, fail_snap_clone_suffix)) {
+        fail_snap_clone_suffix = NULL; errno = ENOSPC; return -1;
     }
     return clonefile(src, dst, flags);
 }
@@ -185,18 +232,18 @@ static int checks, failures;
 static const char old_hash[] = "00000000000000000000000000000000";
 static const char new_hash[] = "123456789abcdef0123456789abcdef0";
 
-static void run_case(const char *save, const char *name, int open_error, int write_error,
+static void run_case(const char *save, const char *cloud, const char *tid, const char *name, int open_error, int write_error,
                      int close_error, int rename_error, int expected_errno) {
     char path[PATH_MAX], temp[PATH_MAX + 8], hash[SS_HASH + 1];
     snprintf(path, sizeof path, "%s.sync", save);
     snprintf(temp, sizeof temp, "%s.tmp", path);
-    FILE *f = fopen(path, "w");
-    if (!f || fprintf(f, "base\t%s\n", old_hash) < 0 || fclose(f)) abort();
+    fail_open = fail_write = fail_close = fail_rename = 0; track_metadata = 0;
+    write_base(save, cloud, tid, 0, old_hash);
     fail_open = open_error; fail_write = write_error; fail_close = close_error; fail_rename = rename_error;
     cleanup_errno = EBUSY; // Cleanup must not replace the original diagnostic.
     closes = renames = unlinks = 0; metadata_fd = -1; metadata = NULL; diagnostic[0] = 0;
     track_metadata = 1;
-    write_base(save, new_hash);
+    write_base(save, cloud, tid, 0, new_hash);
     track_metadata = 0;
     CHECK(closes == !open_error, "every opened stream is closed exactly once");
     if (!open_error) CHECK(fcntl(metadata_fd, F_GETFD) == -1 && errno == EBADF, "file descriptor is closed");
@@ -209,7 +256,7 @@ static void run_case(const char *save, const char *name, int open_error, int wri
     CHECK(access(temp, F_OK) == -1 && errno == ENOENT, "no temporary file remains");
     // Keep the failing implementation's leaked stream from affecting later cases.
     if (metadata) { fclose(metadata); metadata = NULL; }
-    read_base(save, hash);
+    read_base(save, cloud, tid, 0, hash);
     CHECK(!strcmp(hash, expected_errno ? old_hash : new_hash), "failed updates preserve previous metadata; success replaces it");
 }
 // Any file under dir whose contents start with text
@@ -456,8 +503,8 @@ static void concurrent_send_cases(const char *folder) {
     const char *name = "two senders racing over original cloud save";
     snprintf(p, sizeof p, "%s/a", so); put(p, "original");
     CHECK(!ss_pack(so, TID, cf, &mo), "pack original cloud save");
-    snprintf(p, sizeof p, "%s/a", sa); put(p, "save-from-A"); write_base(sa, mo.hash); CHECK(!ss_scan(sa, &ma), "scan A");
-    snprintf(p, sizeof p, "%s/a", sb); put(p, "save-from-B"); write_base(sb, mo.hash); CHECK(!ss_scan(sb, &mb), "scan B");
+    snprintf(p, sizeof p, "%s/a", sa); put(p, "save-from-A"); write_base(sa, cf, TID, 0, mo.hash); CHECK(!ss_scan(sa, &ma), "scan A");
+    snprintf(p, sizeof p, "%s/a", sb); put(p, "save-from-B"); write_base(sb, cf, TID, 0, mo.hash); CHECK(!ss_scan(sb, &mb), "scan B");
 
     race_need = 2; race_arrived = 0; race_hold_ms = 25; rename_in_flight = 0; rename_overlap = 0;
     send_args wa = {sa, TID, cf, -1}, wb = {sb, TID, cf, -1};
@@ -475,7 +522,7 @@ static void concurrent_send_cases(const char *folder) {
     CHECK(cloud_file_is(cf, root, win_txt), "cloud keeps the winning sender's save");
     snprintf(p, sizeof p, "%s/a", win_save); CHECK(is(p, win_txt), "winner's local save intact");
     snprintf(p, sizeof p, "%s/a", lose_save); CHECK(is(p, lose_txt), "stale sender retains its local save");
-    read_base(win_save, base_a); read_base(lose_save, base_b);
+    read_base(win_save, cf, TID, 0, base_a); read_base(lose_save, cf, TID, 0, base_b);
     CHECK(!strcmp(base_a, win_hash), "winner advances its sync base");
     CHECK(!strcmp(base_b, mo.hash), "stale sender retains its previous sync base");
     CHECK(send_save(lose_save, TID, cf) == 0 && cloud_file_is(cf, root, win_txt), "a retry by the stale sender still refuses to overwrite the winner");
@@ -500,7 +547,7 @@ static void concurrent_send_cases(const char *folder) {
     win_hash = wa.ok ? ma.hash : mb.hash;
     CHECK(cloud_file_is(cf, root, win_txt), "cloud holds the winner's initial save");
     snprintf(p, sizeof p, "%s/a", lose_save); CHECK(is(p, lose_txt), "stale sender retains its local save");
-    read_base(win_save, base_a); read_base(lose_save, base_b);
+    read_base(win_save, cf, TID, 0, base_a); read_base(lose_save, cf, TID, 0, base_b);
     CHECK(!strcmp(base_a, win_hash) && !base_b[0], "winner advances base; stale sender keeps empty base");
     CHECK(!save_sync_report(lose_save, TID, cloud_dir, 2000, report, sizeof report) && strstr(report, "conflict=1"), "next start reports conflict for the stale sender");
 
@@ -512,7 +559,7 @@ static void concurrent_send_cases(const char *folder) {
     race_before_store = mutate_create_placeholder;
     CHECK(send_save(sb, TID, cf) == 0, "sender refuses to create save.dmsync once .icloud placeholder appears");
     CHECK(access(cf, F_OK) == -1 && !access(race_placeholder, F_OK), "cloud file not created and placeholder untouched");
-    read_base(sb, base_b); CHECK(!base_b[0], "stale sender keeps empty base");
+    read_base(sb, cf, TID, 0, base_b); CHECK(!base_b[0], "stale sender keeps empty base");
     unlink(race_placeholder);
 
     // 4. A damaged cloud file replaced by a valid competing save before store: stale sender must not overwrite or prune backups.
@@ -522,29 +569,29 @@ static void concurrent_send_cases(const char *folder) {
     snprintf(race_replacement, sizeof race_replacement, "%s/valid-A.dmsync", root);
     CHECK(!ss_pack(sa, TID, race_replacement, &ma), "pack competing valid save A");
     for (int i = 0; i < KEEP_BACKUPS + 2; i++) { snprintf(p, sizeof p, "%s-backups/2020-01-%02d 00.00.00 cloud", sb, i + 1); mkdirs(p); }
-    write_base(sb, mo.hash);
+    write_base(sb, cf, TID, 0, mo.hash);
     race_before_store = mutate_replace_cloud;
     CHECK(send_save(sb, TID, cf) == 0, "stale sender does not overwrite valid save that replaced damaged file");
     CHECK(cloud_file_is(cf, root, "save-from-A"), "competing valid save A survives in cloud");
     CHECK(count_cloud_backups(sb) == KEEP_BACKUPS + 2, "stale sender did not prune or leave a bogus cloud backup");
-    read_base(sb, base_b); CHECK(!strcmp(base_b, mo.hash), "stale sender retains previous base");
+    read_base(sb, cf, TID, 0, base_b); CHECK(!strcmp(base_b, mo.hash), "stale sender retains previous base");
 
     // 5. Cloud file unlinked between fetch and store: stale sender does not recreate it.
     name = "cloud file unlinked before store";
     CHECK(!ss_pack(so, TID, cf, &mo), "re-pack original");
-    write_base(sb, mo.hash);
+    write_base(sb, cf, TID, 0, mo.hash);
     race_before_store = mutate_unlink_cloud;
     CHECK(send_save(sb, TID, cf) == 0 && access(cf, F_OK) == -1, "stale sender does not write over deleted cloud file");
-    read_base(sb, base_b); CHECK(!strcmp(base_b, mo.hash), "stale sender retains previous base after unlink race");
+    read_base(sb, cf, TID, 0, base_b); CHECK(!strcmp(base_b, mo.hash), "stale sender retains previous base after unlink race");
 
     // 6. Cloud file overwritten in-place (same inode, new contents/size) between fetch and store.
     name = "in-place overwrite before store";
     CHECK(!ss_pack(so, TID, cf, &mo), "re-pack original for in-place test");
     CHECK(!ss_pack(sa, TID, race_replacement, &ma), "pack replacement A for in-place test");
-    write_base(sb, mo.hash);
+    write_base(sb, cf, TID, 0, mo.hash);
     race_before_store = mutate_inplace_cloud;
     CHECK(send_save(sb, TID, cf) == 0 && cloud_file_is(cf, root, "save-from-A"), "in-place overwrite detected as stale; competing save survives");
-    read_base(sb, base_b); CHECK(!strcmp(base_b, mo.hash), "stale sender retains previous base after in-place race");
+    read_base(sb, cf, TID, 0, base_b); CHECK(!strcmp(base_b, mo.hash), "stale sender retains previous base after in-place race");
 
     rm_tree(root);
 }
@@ -618,7 +665,7 @@ static void conflict_cloud_backup_cases(const char *folder) {
     snprintf(p, sizeof p, "%s/a", orig); put(p, "base-a");
     CHECK(!ss_scan(orig, &mo), "scan base save");
     snprintf(p, sizeof p, "%s/a", local); put(p, "local-a");
-    write_base(local, mo.hash);
+    write_base(local, cf, TID, 0, mo.hash);
     CHECK(!ss_scan(local, &ml), "scan local save");
     snprintf(p, sizeof p, "%s/a", remote); put(p, "cloud-a");
     snprintf(p, sizeof p, "%s/b", remote); put(p, "cloud-b");
@@ -648,7 +695,7 @@ static void conflict_cloud_backup_cases(const char *folder) {
         CHECK(!has_cloud_stage(local), "failed conflict backup cleans up its staging folder");
         snprintf(p, sizeof p, "%s/my-manual-backup/note.txt", backups);
         CHECK(is(p, "keep-me"), "user-created folder survives failed restore");
-        read_base(local, base);
+        read_base(local, cf, TID, 0, base);
         CHECK(!strcmp(base, mo.hash), "sync base does not advance when conflict backup fails");
         uint8_t *cloud_now = NULL; size_t cloud_now_len = 0;
         CHECK(!read_file_bytes(cf, &cloud_now, &cloud_now_len) && cloud_now_len == cloud_before_len && !memcmp(cloud_now, cloud_before, cloud_before_len),
@@ -688,7 +735,7 @@ static void conflict_cloud_backup_cases(const char *folder) {
     }
     free_names(v, n);
     CHECK(found_new == 1, "newly published cloud backup contains the complete restored cloud save");
-    read_base(local, base);
+    read_base(local, cf, TID, 0, base);
     CHECK(!strcmp(base, ml.hash), "sync base advances to the uploaded local save");
     CHECK(cloud_file_is(cf, root, "local-a"), "cloud archive now holds the local save");
 
@@ -719,7 +766,7 @@ static void xattr_failure_cases(const char *folder) {
     snprintf(p, sizeof p, "%s/plain", local); put(p, "ordinary-file");
     snprintf(p, sizeof p, "%s/.dm-case-1", local); put(p, "alias-content");
     CHECK(!setxattr(p, GUEST_NAME, "Plain", 5, 0, XATTR_NOFOLLOW), "attach guest-name xattr to .dm-case-1 alias");
-    write_base(local, mo.hash);
+    write_base(local, cf, TID, 0, mo.hash);
 
     // Ordinary file lacks GUEST_NAME (ENOATTR) and succeeds alongside the attributed alias
     CHECK(!ss_scan(local, &ml) && ml.files == 2, "scan succeeds with ENOATTR on ordinary file and readable alias xattr");
@@ -732,7 +779,7 @@ static void xattr_failure_cases(const char *folder) {
     CHECK(ss_pack(local, TID, out, &mr) == -1 && errno == EIO, "ss_pack propagates EIO from getxattr through cleanup");
     CHECK(access(out, F_OK) == -1 && errno == ENOENT, "failed ss_pack leaves no partial archive");
     CHECK(send_save(local, TID, cf) == 0, "send_save refuses to upload when getxattr fails");
-    read_base(local, base);
+    read_base(local, cf, TID, 0, base);
     CHECK(!strcmp(base, mo.hash), "previous sync base is unchanged after getxattr failure");
     uint8_t *cloud_now = NULL; size_t cloud_now_len = 0;
     CHECK(!read_file_bytes(cf, &cloud_now, &cloud_now_len) && cloud_now_len == cloud_before_len && !memcmp(cloud_now, cloud_before, cloud_before_len),
@@ -1013,17 +1060,450 @@ static void size_record_recovery_cases(const char *folder) {
 
     rm_tree(root);
 }
+static int bundle_mount_child(const char *save, const char *title, const char *cloud_dir,
+                              const char *suffix, int open_eio, size_t read_at, int eof_eio) {
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) abort();
+    if (!pid) {
+        setenv("DM_SAVE_SYNC", cloud_dir, 1);
+        unsetenv("DM_SAVE_SYNC_CHOICE");
+        fail_bundle_suffix = suffix;
+        fail_bundle_open = open_eio;
+        fail_bundle_read_at = read_at;
+        fail_bundle_eof_eio = eof_eio;
+        int mr = mount_once(save, title);
+        int flushed = mr == 0 ? save_sync_flush(5000) : 0;
+        _exit(mr != 0 ? 2 : flushed ? 0 : 1);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st)) return 99;
+    return WEXITSTATUS(st);
+}
+static int write_file_bytes(const char *path, const uint8_t *buf, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int bad = len && fwrite(buf, 1, len, f) != len;
+    if (fclose(f)) bad = 1;
+    return bad ? -1 : 0;
+}
+static void read_error_preservation_cases(const char *folder) {
+    static const char *TID = "0100000000010000";
+    const char *name = "bundle read errors vs malformed cloud saves";
+    char root[PATH_MAX], cloud_dir[PATH_MAX], title_dir[PATH_MAX], cf[PATH_MAX];
+    char orig[PATH_MAX], local[PATH_MAX], remote[PATH_MAX], p[PATH_MAX], base[SS_HASH + 1], report[2048];
+    ss_meta mo, ml, mr, m;
+    snprintf(root, sizeof root, "%s/read-err", folder);
+    snprintf(cloud_dir, sizeof cloud_dir, "%s/cloud", root);
+    snprintf(title_dir, sizeof title_dir, "%s/%s", cloud_dir, TID);
+    snprintf(cf, sizeof cf, "%s/save.dmsync", title_dir);
+    snprintf(orig, sizeof orig, "%s/orig/save", root);
+    snprintf(local, sizeof local, "%s/local/save", root);
+    snprintf(remote, sizeof remote, "%s/remote/save", root);
+    rm_tree(root); mkdirs(title_dir); mkdirs(orig); mkdirs(local); mkdirs(remote);
+
+    // Two valid saves diverged from a common base
+    snprintf(p, sizeof p, "%s/a", orig); put(p, "common-base");
+    CHECK(!ss_scan(orig, &mo), "scan common base");
+    snprintf(p, sizeof p, "%s/a", local); put(p, "local-progress");
+    write_base(local, cf, TID, 0, mo.hash);
+    CHECK(!ss_scan(local, &ml), "scan local save");
+    snprintf(p, sizeof p, "%s/a", remote); put(p, "cloud-progress-that-must-survive");
+    CHECK(!ss_pack(remote, TID, cf, &mr), "pack competing cloud save");
+
+    uint8_t *valid = NULL; size_t valid_len = 0;
+    int snapshot_ok = !read_file_bytes(cf, &valid, &valid_len) && valid_len > HDR + ENT;
+    CHECK(snapshot_ok, "snapshot valid cloud bundle");
+    if (!snapshot_ok) {
+        free(valid);
+        rm_tree(root);
+        return;
+    }
+
+    // 1. Direct ss_read outcomes: unavailable (fopen EIO, mid-read EIO, trailer fgetc EIO, unknown version) vs malformed (truncation, digest)
+    fail_bundle_suffix = "/save.dmsync";
+    fail_bundle_open = 1; fail_bundle_read_at = (size_t)-1; fail_bundle_eof_eio = 0;
+    errno = 0;
+    CHECK(ss_read(cf, NULL, &m) == SS_READ_UNAVAILABLE && errno == EIO && !m.hash[0] && !m.title[0] && !m.device[0],
+          "ss_read reports UNAVAILABLE on fopen EIO");
+
+    fail_bundle_open = 0; fail_bundle_read_at = 32; fail_bundle_eof_eio = 0;
+    errno = 0;
+    CHECK(ss_read(cf, NULL, &m) == SS_READ_UNAVAILABLE && errno == EIO && !m.hash[0] && !m.title[0],
+          "ss_read reports UNAVAILABLE on header fread EIO");
+
+    fail_bundle_open = 0; fail_bundle_read_at = HDR + ENT + 4; fail_bundle_eof_eio = 0;
+    errno = 0;
+    CHECK(ss_read(cf, NULL, &m) == SS_READ_UNAVAILABLE && errno == EIO && !m.hash[0] && !m.title[0] && !m.device[0] && m.saved == 0,
+          "ss_read reports UNAVAILABLE on payload fread EIO and clears header fields");
+
+    fail_bundle_open = 0; fail_bundle_read_at = (size_t)-1; fail_bundle_eof_eio = 1;
+    errno = 0;
+    CHECK(ss_read(cf, NULL, &m) == SS_READ_UNAVAILABLE && errno == EIO && !m.hash[0] && !m.title[0],
+          "ss_read reports UNAVAILABLE on trailer fgetc EIO instead of accepting EOF");
+
+    fail_bundle_suffix = NULL; fail_bundle_open = 0; fail_bundle_read_at = (size_t)-1; fail_bundle_eof_eio = 0;
+
+    // Unknown format version -> UNAVAILABLE (ENOTSUP)
+    char v2_path[PATH_MAX], trunc_path[PATH_MAX], badhash_path[PATH_MAX];
+    snprintf(v2_path, sizeof v2_path, "%s/v2.dmsync", root);
+    snprintf(trunc_path, sizeof trunc_path, "%s/trunc.dmsync", root);
+    snprintf(badhash_path, sizeof badhash_path, "%s/badhash.dmsync", root);
+    uint8_t *mut = malloc(valid_len); if (!mut) abort();
+    memcpy(mut, valid, valid_len);
+    uint32_t v2 = 2; memcpy(mut + 8, &v2, 4);
+    CHECK(!write_file_bytes(v2_path, mut, valid_len), "write version-2 bundle");
+    errno = 0;
+    CHECK(ss_read(v2_path, NULL, &m) == SS_READ_UNAVAILABLE && errno == ENOTSUP && !m.hash[0] && !m.title[0],
+          "ss_read treats unknown format version as UNAVAILABLE");
+
+    CHECK(!write_file_bytes(trunc_path, valid, valid_len - 1), "write truncated bundle");
+    CHECK(ss_read(trunc_path, NULL, &m) == SS_READ_MALFORMED && !m.hash[0] && !m.title[0],
+          "ss_read treats truncated bundle as MALFORMED");
+
+    memcpy(mut, valid, valid_len);
+    mut[16] = mut[16] == '0' ? '1' : '0';
+    CHECK(!write_file_bytes(badhash_path, mut, valid_len), "write bad-digest bundle");
+    CHECK(ss_read(badhash_path, NULL, &m) == SS_READ_MALFORMED && !m.hash[0] && !m.title[0],
+          "ss_read treats digest mismatch as MALFORMED");
+
+    // 2. send_save with conflicting saves + injected fopen/read/trailer EIO leaves active cloud bytes and sync base untouched
+    for (int mode = 0; mode < 3; mode++) {
+        fail_bundle_suffix = "/theirs.dmsync";
+        fail_bundle_open = (mode == 0);
+        fail_bundle_read_at = (mode == 1) ? (size_t)(HDR + 4) : (size_t)-1;
+        fail_bundle_eof_eio = (mode == 2);
+        CHECK(send_save(local, TID, cf) == 0, "send_save refuses overwrite on fetched-bundle EIO");
+        fail_bundle_suffix = NULL; fail_bundle_open = 0; fail_bundle_read_at = (size_t)-1; fail_bundle_eof_eio = 0;
+
+        uint8_t *now = NULL; size_t now_len = 0;
+        CHECK(!read_file_bytes(cf, &now, &now_len) && now_len == valid_len && !memcmp(now, valid, valid_len),
+              "active cloud bytes are identical after fetched-bundle EIO");
+        free(now);
+        read_base(local, cf, TID, 0, base);
+        CHECK(!strcmp(base, mo.hash), "sync marker is unchanged after fetched-bundle EIO");
+        CHECK(count_cloud_backups(local) == 0, "no bogus damaged-cloud backup created on EIO");
+    }
+
+    // 3. Repeat without fault: normal conflict handling still preserves both saves and reports conflict=1
+    CHECK(send_save(local, TID, cf) == 0 && cloud_file_is(cf, root, "cloud-progress-that-must-survive"),
+          "without fault, send_save still respects conflict");
+    read_base(local, cf, TID, 0, base);
+    CHECK(!strcmp(base, mo.hash), "sync marker stays at common base during conflict");
+    CHECK(!save_sync_report(local, TID, cloud_dir, 2000, report, sizeof report) &&
+          strstr(report, "cloud=1 ") && strstr(report, "conflict=1"),
+          "report without fault sees cloud=1 and conflict=1");
+
+    // 4. save_sync_report and mount_once distinguish UNAVAILABLE (EIO / unknown version) from MALFORMED
+    fail_bundle_suffix = ".dmsync";
+    fail_bundle_open = 0; fail_bundle_read_at = HDR + 4; fail_bundle_eof_eio = 0;
+    CHECK(!save_sync_report(local, TID, cloud_dir, 2000, report, sizeof report) &&
+          strstr(report, "cloud=-1 ") && strstr(report, "chash=- ") && strstr(report, "cdevice=- ") && strstr(report, "conflict=0"),
+          "save_sync_report marks bundle read EIO as cloud=-1 (unavailable)");
+    fail_bundle_suffix = NULL; fail_bundle_read_at = (size_t)-1;
+
+    CHECK(bundle_mount_child(local, TID, cloud_dir, "/in.dmsync", 0, HDR + 4, 0) == 1,
+          "mount_once does not push on fetched-bundle read EIO");
+    read_base(local, cf, TID, 0, base);
+    CHECK(!strcmp(base, mo.hash) && cloud_file_is(cf, root, "cloud-progress-that-must-survive") && count_cloud_backups(local) == 0,
+          "mount_once preserves sync base and cloud save on read EIO");
+
+    // Unknown format version in cloud: report -> cloud=-1, send_save refuses, mount_once keeps sync base
+    memcpy(mut, valid, valid_len);
+    memcpy(mut + 8, &v2, 4);
+    CHECK(!write_file_bytes(cf, mut, valid_len), "place version-2 bundle in cloud");
+    CHECK(!save_sync_report(local, TID, cloud_dir, 2000, report, sizeof report) &&
+          strstr(report, "cloud=-1 ") && strstr(report, "conflict=0"),
+          "save_sync_report marks unknown version as cloud=-1");
+    CHECK(send_save(local, TID, cf) == 0, "send_save refuses to overwrite unknown-version bundle");
+    CHECK(bundle_mount_child(local, TID, cloud_dir, NULL, 0, (size_t)-1, 0) == 1,
+          "mount_once does not push over unknown-version bundle");
+    read_base(local, cf, TID, 0, base);
+    CHECK(!strcmp(base, mo.hash) && count_cloud_backups(local) == 0,
+          "unknown-version bundle leaves sync base and cloud backups untouched");
+
+    // 5. Actual truncation and digest mismatch still report cloud=0, retain damaged backup, and recover via send_save / mount_once
+    for (int kind = 0; kind < 2; kind++) {
+        char backups[PATH_MAX]; snprintf(backups, sizeof backups, "%s-backups", local);
+        rm_tree(backups);
+        write_base(local, cf, TID, 0, mo.hash);
+        if (kind == 0) {
+            CHECK(!write_file_bytes(cf, valid, valid_len - 1), "place truncated bundle in cloud");
+        } else {
+            memcpy(mut, valid, valid_len);
+            mut[16] = mut[16] == '0' ? '1' : '0';
+            CHECK(!write_file_bytes(cf, mut, valid_len), "place digest-mismatch bundle in cloud");
+        }
+        CHECK(!save_sync_report(local, TID, cloud_dir, 2000, report, sizeof report) &&
+              strstr(report, "cloud=0 ") && strstr(report, "conflict=0"),
+              "save_sync_report marks confirmed malformed cloud bundle as cloud=0");
+        CHECK(bundle_mount_child(local, TID, cloud_dir, NULL, 0, (size_t)-1, 0) == 0,
+              "mount_once recovers over confirmed malformed bundle and pushes local save");
+        CHECK(count_cloud_backups(local) == 1, "damaged cloud bundle was kept in cloud backup before replacement");
+        CHECK(cloud_file_is(cf, root, "local-progress"), "cloud now holds local save after malformed recovery");
+        read_base(local, cf, TID, 0, base);
+        CHECK(!strcmp(base, ml.hash), "sync base advances after malformed recovery");
+    }
+
+    free(mut); free(valid);
+    rm_tree(root);
+}
+static void snapshot_failure_cases(const char *folder) {
+    const char *name = "snapshot clone failure";
+    const char *TID = "0100000000010000";
+    char root[PATH_MAX], local[PATH_MAX], dev[PATH_MAX], cloud_dir[PATH_MAX], cf[PATH_MAX], p[PATH_MAX], snap_dir[PATH_MAX], snap_base[PATH_MAX], base[SS_HASH + 1];
+    snprintf(root, sizeof root, "%s/snap-fail", folder);
+    snprintf(local, sizeof local, "%s/local/save", root);
+    snprintf(dev, sizeof dev, "%s_device", local);
+    snprintf(cloud_dir, sizeof cloud_dir, "%s/cloud", root);
+    snprintf(cf, sizeof cf, "%s/%s/save.dmsync", cloud_dir, TID);
+    snprintf(snap_dir, sizeof snap_dir, "%s/direct-snap", root);
+    snprintf(snap_base, sizeof snap_base, "%s/s", snap_dir);
+    mkdirs(local); mkdirs(dev); mkdirs(cloud_dir); mkdirs(snap_dir);
+
+    // Initial synced v1 across all 4 components (save, save_device, save.size, save_device.size)
+    snprintf(p, sizeof p, "%s/progress.dat", local); put(p, "v1-acc");
+    snprintf(p, sizeof p, "%s/dev.dat", dev); put(p, "v1-dev");
+    snprintf(p, sizeof p, "%s.size", local); put(p, "67108864 2097152\n");
+    snprintf(p, sizeof p, "%s_device.size", local); put(p, "33554432 2097152\n");
+    CHECK(send_save(local, TID, cf) == 1, "initial v1 send succeeds");
+    ss_meta mv1;
+    CHECK(ss_read(cf, NULL, &mv1) == SS_READ_OK && mv1.files == 2, "cloud holds valid v1 bundle");
+    read_base(local, cf, TID, 0, base);
+    CHECK(!strcmp(base, mv1.hash), "sync base matches v1");
+
+    // Advance local save to v2 across all 4 components
+    snprintf(p, sizeof p, "%s/progress.dat", local); put(p, "v2-acc");
+    snprintf(p, sizeof p, "%s/dev.dat", dev); put(p, "v2-dev");
+    snprintf(p, sizeof p, "%s.size", local); put(p, "83886080 4194304\n");
+    snprintf(p, sizeof p, "%s_device.size", local); put(p, "50331648 4194304\n");
+
+    // Direct dm_fs_snapshot_committed failure on component 2/3/4 must discard already-cloned earlier components
+    const char *suffixes[] = { "/s_device", "/s.size", "/s_device.size" };
+    for (size_t i = 0; i < sizeof suffixes / sizeof *suffixes; i++) {
+        fail_snap_clone_suffix = suffixes[i];
+        errno = 0;
+        CHECK(dm_fs_snapshot_committed(local, snap_base) == -1 && errno == ENOSPC,
+              "direct snapshot returns -1/ENOSPC when component clone fails");
+        char c0[PATH_MAX], c1[PATH_MAX], c2[PATH_MAX], c3[PATH_MAX];
+        snprintf(c0, sizeof c0, "%s", snap_base);
+        snprintf(c1, sizeof c1, "%s_device", snap_base);
+        snprintf(c2, sizeof c2, "%s.size", snap_base);
+        snprintf(c3, sizeof c3, "%s_device.size", snap_base);
+        CHECK(access(c0, F_OK) != 0 && access(c1, F_OK) != 0 && access(c2, F_OK) != 0 && access(c3, F_OK) != 0,
+              "direct snapshot discards all partial components on failure");
+
+        // Through send_save: returns 0, leaves previous cloud archive and sync base intact, cleans up .sync-tmp
+        fail_snap_clone_suffix = suffixes[i];
+        CHECK(send_save(local, TID, cf) == 0, "send_save fails cleanly on injected snapshot clone error");
+        ss_meta cur;
+        CHECK(ss_read(cf, NULL, &cur) == SS_READ_OK && !strcmp(cur.hash, mv1.hash),
+              "previous cloud archive stays intact after snapshot clone failure");
+        read_base(local, cf, TID, 0, base);
+        CHECK(!strcmp(base, mv1.hash), "sync base stays at v1 after snapshot clone failure");
+        snprintf(p, sizeof p, "%s.sync-tmp", local);
+        CHECK(access(p, F_OK) != 0, "sync-tmp is cleaned up after snapshot clone failure");
+    }
+
+    // Without fault injection, send_save publishes v2 cleanly
+    CHECK(send_save(local, TID, cf) == 1, "send_save succeeds once snapshot fault clears");
+    ss_meta mv2;
+    CHECK(ss_read(cf, NULL, &mv2) == SS_READ_OK && strcmp(mv2.hash, mv1.hash) != 0 && mv2.files == 2,
+          "cloud archive advances to v2 after recovery");
+    rm_tree(root);
+}
+static void reset_scheduler_slots(void) {
+    for (int i = 0; i < SS_USERS; i++) {
+        atomic_store(&g_slots[i].on, 0);
+        atomic_store(&g_slots[i].offline, 0);
+        g_slots[i].want = g_slots[i].busy = g_slots[i].failed = 0;
+        g_slots[i].commits = g_slots[i].sent = g_slots[i].quiet_seen = 0;
+        g_slots[i].quiet_until = (struct timespec){0, 0};
+    }
+}
+
+static void fake_commit(int u, struct timespec at) {
+    g_slots[u].commits++;
+    g_slots[u].quiet_seen = g_slots[u].commits;
+    g_slots[u].quiet_until = ts_add_ms(at, QUIET_MS);
+}
+
+static void sender_scheduler_cases(void) {
+    const char *name = "sender scheduler";
+    struct timespec t0 = {1000, 0}, wait = {0, 0};
+    reset_scheduler_slots();
+    CHECK(sender_pick_locked(t0, 0, &wait) == -1, "scheduler: idle when no slot is active");
+
+    // 1. Single-user commit batching preserves QUIET_MS quiet period
+    atomic_store(&g_slots[0].on, 1);
+    fake_commit(0, t0);
+    CHECK(sender_pick_locked(t0, 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(t0, QUIET_MS)) == 0,
+          "scheduler: single commit waits QUIET_MS");
+    fake_commit(0, ts_add_ms(t0, 1500));
+    CHECK(sender_pick_locked(ts_add_ms(t0, 2900), 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(t0, 4500)) == 0,
+          "scheduler: second commit extends quiet window to batch");
+    CHECK(sender_pick_locked(ts_add_ms(t0, 4500), 0, &wait) == 0,
+          "scheduler: fires once QUIET_MS elapses after last commit");
+    g_slots[0].sent = g_slots[0].commits;
+    CHECK(sender_pick_locked(ts_add_ms(t0, 4500), 1, &wait) == -1,
+          "scheduler: returns idle after batched commits are sent");
+
+    // 2. Urgent request on slot 1 preempts busy slot 0 immediately even as slot 0 keeps committing
+    reset_scheduler_slots();
+    atomic_store(&g_slots[0].on, 1);
+    atomic_store(&g_slots[1].on, 1);
+    fake_commit(0, t0);
+    CHECK(sender_pick_locked(t0, 0, &wait) == -2, "scheduler: busy slot 0 enters quiet wait");
+    g_slots[1].want = 1;
+    for (int step = 1; step <= 4; step++) {
+        struct timespec now = ts_add_ms(t0, step * 500);
+        fake_commit(0, now);
+        CHECK(sender_pick_locked(now, 0, &wait) == 1,
+              "scheduler: urgent slot 1 preempts continuously committing slot 0");
+    }
+    g_slots[1].want = 0;
+
+    // 3. Idle debounced slot 1 is not starved by continuously committing slot 0
+    reset_scheduler_slots();
+    atomic_store(&g_slots[0].on, 1);
+    atomic_store(&g_slots[1].on, 1);
+    fake_commit(0, t0);
+    fake_commit(1, ts_add_ms(t0, 500));
+    fake_commit(0, ts_add_ms(t0, 1500));
+    CHECK(sender_pick_locked(ts_add_ms(t0, 1500), 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(t0, 3500)) == 0,
+          "scheduler: earliest quiet deadline tracks idle slot 1, not continually reset slot 0");
+    fake_commit(0, ts_add_ms(t0, 3400));
+    CHECK(sender_pick_locked(ts_add_ms(t0, 3500), 0, &wait) == 1,
+          "scheduler: idle slot 1 runs at its deadline while slot 0 is still active");
+    g_slots[1].sent = g_slots[1].commits;
+
+    // 4. Simultaneous urgent requests (or flush) alternate fairly via round-robin
+    reset_scheduler_slots();
+    atomic_store(&g_slots[0].on, 1);
+    atomic_store(&g_slots[1].on, 1);
+    atomic_store(&g_slots[2].on, 1);
+    g_slots[0].want = g_slots[1].want = g_slots[2].want = 1;
+    int u0 = sender_pick_locked(t0, 0, &wait);
+    int u1 = sender_pick_locked(t0, (u0 + 1) % SS_USERS, &wait);
+    int u2 = sender_pick_locked(t0, (u1 + 1) % SS_USERS, &wait);
+    CHECK(u0 == 0 && u1 == 1 && u2 == 2,
+          "scheduler: simultaneous urgent slots advance round-robin instead of starving higher slots");
+
+    // 5. Untimestamped direct commit initializes deadline cleanly, and backward clock jump clamps wait to QUIET_MS
+    reset_scheduler_slots();
+    atomic_store(&g_slots[0].on, 1);
+    g_slots[0].commits = 1;
+    CHECK(sender_pick_locked(t0, 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(t0, QUIET_MS)) == 0,
+          "scheduler: untimestamped dirty slot initializes QUIET_MS deadline");
+    struct timespec jumped_back = {100, 0};
+    CHECK(sender_pick_locked(jumped_back, 0, &wait) == -2 && ts_cmp(wait, ts_add_ms(jumped_back, QUIET_MS)) == 0,
+          "scheduler: backward clock jump clamps quiet wait to QUIET_MS");
+
+    reset_scheduler_slots();
+}
+
+static void destination_history_cases(const char *folder) {
+    const char *name = "destination-bound sync history";
+    const char *TID1 = "010049900F546000", *TID2 = "010049900F546001";
+    char root[PATH_MAX], save[PATH_MAX], cloud_a[PATH_MAX], cloud_b[PATH_MAX], link_a[PATH_MAX];
+    char cf_a[PATH_MAX], cf_b[PATH_MAX], cf_link[PATH_MAX], cf_dup[PATH_MAX], cf_rel[PATH_MAX], sp[PATH_MAX];
+    char hash[SS_HASH + 1];
+    snprintf(root, sizeof root, "%s/dest-hist", folder);
+    snprintf(save, sizeof save, "%s/save", root);
+    snprintf(cloud_a, sizeof cloud_a, "%s/cloud-a", root);
+    snprintf(cloud_b, sizeof cloud_b, "%s/cloud-b", root);
+    snprintf(link_a, sizeof link_a, "%s/cloud-a-link", root);
+    snprintf(cf_a, sizeof cf_a, "%s/%s/save.dmsync", cloud_a, TID1);
+    snprintf(cf_b, sizeof cf_b, "%s/%s/save.dmsync", cloud_b, TID1);
+    snprintf(cf_link, sizeof cf_link, "%s/%s/save.dmsync", link_a, TID1);
+    snprintf(cf_dup, sizeof cf_dup, "%s//./nonexist/../%s/save.dmsync", cloud_a, TID1);
+    rm_tree(root); mkdirs(save); mkdirs(cloud_a); mkdirs(cloud_b);
+    CHECK(!symlink(cloud_a, link_a), "create symlink to cloud A");
+
+    // 1. Exact destination/title/user matches; symlink, duplicate-slash, and non-existent leaf paths canonicalize identically.
+    write_base(save, cf_a, TID1, 0, new_hash);
+    read_base(save, cf_a, TID1, 0, hash);
+    CHECK(!strcmp(hash, new_hash), "exact destination, title, and user match");
+    read_base(save, cf_link, TID1, 0, hash);
+    CHECK(!strcmp(hash, new_hash), "symlinked cloud folder canonicalizes to same destination before leaf exists");
+    read_base(save, cf_dup, "010049900f546000", 0, hash);
+    CHECK(!strcmp(hash, new_hash), "duplicate slashes, .. normalization, and lowercase title canonicalize to same destination");
+
+    // Creating the leaf file keeps the exact same canonical key.
+    snprintf(sp, sizeof sp, "%s/%s", cloud_a, TID1); mkdirs(sp);
+    put(cf_a, "placeholder");
+    read_base(save, cf_a, TID1, 0, hash);
+    CHECK(!strcmp(hash, new_hash), "existing leaf file matches key written before file existed");
+    read_base(save, cf_link, TID1, 0, hash);
+    CHECK(!strcmp(hash, new_hash), "symlinked existing leaf file matches canonical key");
+
+    // 2. Unmatched destination, title, or user returns empty (unverified).
+    read_base(save, cf_b, TID1, 0, hash);
+    CHECK(!hash[0], "different cloud folder is treated as unverified");
+    read_base(save, cf_a, TID2, 0, hash);
+    CHECK(!hash[0], "different title ID is treated as unverified");
+    read_base(save, cf_a, TID1, 1, hash);
+    CHECK(!hash[0], "different user slot is treated as unverified");
+
+    // 3. Legacy destination-less .sync and malformed/duplicate .sync files are treated as unverified.
+    snprintf(sp, sizeof sp, "%s.sync", save);
+    {
+        FILE *f = fopen(sp, "w");
+        if (!f || fprintf(f, "base\t%s\n", new_hash) < 0 || fclose(f)) abort();
+    }
+    read_base(save, cf_a, TID1, 0, hash);
+    CHECK(!hash[0], "legacy destination-less .sync is treated as unverified");
+
+    // Missing user field
+    {
+        char canon[PATH_MAX];
+        CHECK(!canonicalize_cloud_path(cf_a, canon, sizeof canon), "canonicalize cf_a");
+        FILE *f = fopen(sp, "w");
+        if (!f || fprintf(f, "base\t%s\ncloud\t%s\ntitle\t%s\n", new_hash, canon, TID1) < 0 || fclose(f)) abort();
+    }
+    read_base(save, cf_a, TID1, 0, hash);
+    CHECK(!hash[0], ".sync missing user line is treated as unverified");
+
+    // Duplicate base line
+    {
+        char canon[PATH_MAX];
+        CHECK(!canonicalize_cloud_path(cf_a, canon, sizeof canon), "canonicalize cf_a for dup test");
+        FILE *f = fopen(sp, "w");
+        if (!f || fprintf(f, "base\t%s\nbase\t%s\ncloud\t%s\ntitle\t%s\nuser\t0\n", new_hash, old_hash, canon, TID1) < 0 || fclose(f)) abort();
+    }
+    read_base(save, cf_a, TID1, 0, hash);
+    CHECK(!hash[0], ".sync with duplicate base line is treated as unverified");
+
+    // 4. Special characters ('%', '\t') in a cloud folder name encode safely and round-trip without corrupting TSV fields.
+    snprintf(cf_rel, sizeof cf_rel, "%s/dir%%25\tname/%s/save.dmsync", root, TID1);
+    write_base(save, cf_rel, TID1, 2, new_hash);
+    read_base(save, cf_rel, TID1, 2, hash);
+    CHECK(!strcmp(hash, new_hash), "cloud path with percent and tab round-trips cleanly for user 2");
+    read_base(save, cf_rel, TID1, 0, hash);
+    CHECK(!hash[0], "user 2 history does not match user 0");
+
+    // 5. Cleared base ("") reads back empty.
+    write_base(save, cf_a, TID1, 0, "");
+    read_base(save, cf_a, TID1, 0, hash);
+    CHECK(!hash[0], "cleared base reads back empty");
+
+    rm_tree(root);
+}
+
 int main(void) {
-    char folder[] = "/tmp/dm-save-sync-metadata-XXXXXX", save[PATH_MAX], path[PATH_MAX];
+    sender_scheduler_cases();
+    char folder[] = "/tmp/dm-save-sync-metadata-XXXXXX", save[PATH_MAX], path[PATH_MAX], cf[PATH_MAX];
     if (!mkdtemp(folder)) return 1;
     snprintf(save, sizeof save, "%s/save", folder);
-    run_case(save, "open failure", 1, 0, 0, 0, EACCES);
-    run_case(save, "write failure", 0, 1, 0, 0, ENOSPC);
-    run_case(save, "write and close failures", 0, 1, 1, 0, ENOSPC);
-    run_case(save, "close failure", 0, 0, 1, 0, EIO);
-    run_case(save, "rename failure", 0, 0, 0, 1, EROFS);
-    run_case(save, "success", 0, 0, 0, 0, 0);
+    snprintf(cf, sizeof cf, "%s/cloud/0100000000010000/save.dmsync", folder);
+    run_case(save, cf, "0100000000010000", "open failure", 1, 0, 0, 0, EACCES);
+    run_case(save, cf, "0100000000010000", "write failure", 0, 1, 0, 0, ENOSPC);
+    run_case(save, cf, "0100000000010000", "write and close failures", 0, 1, 1, 0, ENOSPC);
+    run_case(save, cf, "0100000000010000", "close failure", 0, 0, 1, 0, EIO);
+    run_case(save, cf, "0100000000010000", "rename failure", 0, 0, 0, 1, EROFS);
+    run_case(save, cf, "0100000000010000", "success", 0, 0, 0, 0, 0);
     snprintf(path, sizeof path, "%s.sync", save); unlink(path);
+    destination_history_cases(folder);
     {
         char root[PATH_MAX], both[PATH_MAX], one[PATH_MAX]; const char *name;
         struct fault none = {0};
@@ -1050,6 +1530,8 @@ int main(void) {
     xattr_failure_cases(folder);
     start_backup_cases(folder);
     size_record_recovery_cases(folder);
+    read_error_preservation_cases(folder);
+    snapshot_failure_cases(folder);
     rmdir(folder);
     printf("save-sync metadata: %d checks, %d failed\n", checks, failures);
     return failures != 0;

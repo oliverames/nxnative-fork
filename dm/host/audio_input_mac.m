@@ -165,6 +165,8 @@ static void input_listen(void) {
     });
 }
 
+void dm_audio_input_platform_listen(void) { input_listen(); }
+
 static int input_prepare_locked(void) {
     if (g_input.unit) return !atomic_load_explicit(&g_input.failed, memory_order_acquire);
     if (atomic_load_explicit(&g_input.failed, memory_order_acquire)) return 0;
@@ -267,6 +269,8 @@ void dm_audio_input_platform_close(void) {
     input_cleanup_locked();
     pthread_mutex_unlock(&g_input_lock);
 }
+
+void dm_audio_input_platform_session_release(void) { }
 
 void dm_audio_input_platform_info(char name[0x100], char uid[0x100], double *sample_rate, int *channels) {
     pthread_mutex_lock(&g_input_lock);

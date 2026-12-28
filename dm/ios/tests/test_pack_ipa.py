@@ -270,16 +270,73 @@ class PackIpa(unittest.TestCase):
     def test_stream_drains_pool_before_later_jobs(self):
         load, stream, events, submitted = pack.load, pack.Zip.stream, [], []
         class Pool(pack.cf.ThreadPoolExecutor):
-            def submit(self, fn, path, deflate):
-                submitted.append(Path(path).name)
-                return super().submit(fn, path, deflate)
+            def submit(self, fn, *args):
+                if fn is loaded: submitted.append(Path(args[0]).name)
+                return super().submit(fn, *args)
         def loaded(path, deflate):
             result = load(path, deflate); events.append(Path(path).name); return result
-        def streamed(z, e, deflate):
+        def streamed(z, e, deflate, pool=None):
             self.assertIn('random.bin', events); self.assertNotIn('exe', submitted)
-            return stream(z, e, deflate)
+            return stream(z, e, deflate, pool)
         with patch.object(pack, 'load', loaded), patch.object(pack.Zip, 'stream', streamed), patch.object(pack.cf, 'ThreadPoolExecutor', Pool): self.run_pack(big=40000)
         self.same_as_fresh(big=40000)
+
+    def test_stream_parallel_multiblock_deflate(self):
+        block = 64 << 10
+        workers = 2
+        # Enough blocks to exceed the 2 * workers in-flight limit, mixing incompressible (stored deflate)
+        # blocks and compressible blocks primed with the previous block's 32 KB tail.
+        tail = os.urandom(32768)
+        mixed = b''.join([
+            os.urandom(block - 32768) + tail,
+            tail + b'ABCD1234' * ((block - 32768) // 8),
+            os.urandom(block - 32768) + tail,
+            tail + b'\x00' * (block - 32768),
+            b'repeat-pattern!' * (block // 15),
+            os.urandom(block),
+            b'Z',
+        ])
+        exact = b'exact-multiple!!' * (2 * block // 16)
+        short = b'just-under-edge!' * (2 * block // 16)
+        short = short[:-1]
+        incomp = os.urandom(2 * block + 17)
+        files = {'mixed.img': mixed, 'exact.img': exact, 'short.img': short, 'incomp.img': incomp}
+        for name, data in files.items(): (self.rom / name).write_bytes(data)
+        with patch.object(pack, 'BLOCK', block), patch.object(pack.os, 'cpu_count', return_value=workers):
+            self.run_pack(big=block)
+            with zipfile.ZipFile(self.out) as z:
+                self.assertIsNone(z.testzip())
+                for name, data in files.items():
+                    info = z.getinfo('Payload/DmIOS.app/romfs/' + name)
+                    self.assertEqual(z.read(info), data, name)
+                    if name == 'incomp.img': self.assertEqual(info.compress_type, zipfile.ZIP_STORED)
+                    else:
+                        self.assertEqual(info.compress_type, zipfile.ZIP_DEFLATED)
+                        self.assertLess(info.compress_size, len(data))
+            self.run_pack(big=block)
+            self.assertEqual(self.reused, 6 + len(files))
+            self.same_as_fresh(big=block)
+            # Worker failure and mid-stream size change across block boundaries preserve the previous IPA.
+            before, index = self.out.read_bytes(), Path(str(self.out) + '.idx').read_bytes()
+            (self.rom / 'exact.img').write_bytes(exact + b'!')
+            with patch.object(pack, 'deflate_block', side_effect=RuntimeError('worker boom')):
+                with self.assertRaisesRegex(RuntimeError, 'worker boom'): self.run_pack(big=block)
+            self.assertEqual(self.out.read_bytes(), before)
+            self.assertEqual(Path(str(self.out) + '.idx').read_bytes(), index)
+            self.assertFalse(Path(str(self.out) + '.partial').exists())
+            stream = pack.Zip.stream
+            for grow in (False, True):
+                with self.subTest(grow=grow):
+                    (self.rom / 'exact.img').write_bytes(exact)
+                    def changed(z, e, deflate, pool=None, grow=grow):
+                        if e.path == str(self.rom / 'exact.img'):
+                            (self.rom / 'exact.img').write_bytes(exact + b'x' * block if grow else exact[:-block // 2])
+                        return stream(z, e, deflate, pool)
+                    with patch.object(pack.Zip, 'stream', changed), self.assertRaisesRegex(SystemExit, 'changed size while it was packed'):
+                        self.run_pack(big=block)
+                    self.assertEqual(self.out.read_bytes(), before)
+                    self.assertEqual(Path(str(self.out) + '.idx').read_bytes(), index)
+                    self.assertFalse(Path(str(self.out) + '.partial').exists())
 
     def test_local_header_mismatch_recompresses(self):
         self.run_pack(); offset = self.offset('exe')
@@ -353,14 +410,44 @@ class PackIpa(unittest.TestCase):
             for grow in (False, True):
                 with self.subTest(store=store, grow=grow):
                     source.write_bytes(b'code' * 3000)
-                    def changed(z, e, deflate):
+                    def changed(z, e, deflate, pool=None):
                         if e.path == str(source):
                             data = source.read_bytes(); source.write_bytes(data + b'grow' if grow else data[:-4])
-                        return stream(z, e, deflate)
+                        return stream(z, e, deflate, pool)
                     with patch.object(pack.Zip, 'stream', changed), self.assertRaisesRegex(SystemExit, 'changed size while it was packed'):
                         self.run_pack(None, *(['--store', 'exe'] if store else []), big=1024)
                     self.assertEqual(self.out.read_bytes(), before); self.assertEqual(Path(str(self.out) + '.idx').read_bytes(), index)
                     for suffix in ('.partial', '.clone'): self.assertFalse(Path(str(self.out) + suffix).exists())
+
+    def test_closes_old_ipa_before_replace(self):
+        self.run_pack()
+        load_index, replace, opened, closed_before_replace = pack.load_index, os.replace, [], []
+        def track_index(out):
+            result = load_index(out)
+            if result: opened.append(result[0])
+            return result
+        def checked_replace(src, dst):
+            if str(dst) == str(self.out): closed_before_replace.append(opened[-1].closed)
+            return replace(src, dst)
+        with patch.object(pack, 'load_index', track_index), patch.object(pack.os, 'replace', checked_replace):
+            self.run_pack()
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(closed_before_replace, [True])
+        self.assertTrue(opened[0].closed)
+        self.assertEqual(self.reused, 6)
+        self.same_as_fresh()
+
+    def test_prefix_error_closes_old_ipa(self):
+        self.run_pack()
+        load_index, opened = pack.load_index, []
+        def track_index(out):
+            result = load_index(out)
+            if result: opened.append(result[0])
+            return result
+        with patch.object(pack, 'load_index', track_index), patch.object(pack, 'prefix', side_effect=OSError('prefix failed')):
+            with self.assertRaisesRegex(OSError, 'prefix failed'): self.run_pack()
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)
 
     def test_non_apfs_mapping_never_reuses_files(self):
         self.assertEqual(pack.fs_type(self.tmp / 'missing'), b'')
@@ -368,9 +455,12 @@ class PackIpa(unittest.TestCase):
         for unsafe, filesystem, expected in (({str(self.rom)}, b'exfat', 2), ({str(self.app)}, b'exfat', 4), ({str(self.app), str(self.rom)}, b'', 0)):
             with self.subTest(unsafe=unsafe, filesystem=filesystem):
                 with patch.object(pack, 'fs_type', side_effect=lambda root: filesystem if root in unsafe else b'apfs') as fs, \
+                        patch.object(pack, 'load_index', wraps=pack.load_index) as load_index, \
                         patch.object(pack, 'load', wraps=pack.load) as loaded:
                     self.run_pack()
                 self.assertEqual(self.reused, expected)
+                self.assertEqual(load_index.call_count, int(expected > 0))
+                if expected == 0: self.assertEqual(self.kept, 0)
                 self.assertEqual({call.args[0] for call in fs.call_args_list}, {str(self.app), str(self.rom)})
                 self.assertEqual(fs.call_count, 2)
                 self.assertEqual(len(loaded.call_args_list), 6 - expected)

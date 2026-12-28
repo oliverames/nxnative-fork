@@ -23,7 +23,10 @@ TOTAL_CAP = 20 * 1024 * 1024    # the zip's text content, before compression
 FILE_CAP = 4 * 1024 * 1024      # one file: longer ones keep the first and last half of this
 CRASH_MAX, CRASH_DAYS = 3, 7
 GPU_EVENT_MAX = 10
+COMPILER_MAX = 5                # Metal compiler crash reports: one run can leave dozens of the same fault
+COMPILER_HEAD = 1 << 16         # bytes of a compiler crash report read for the process it compiled for (responsibleProc sits within its first 2 KB)
 GPU_EVENT_MARGIN = 120          # seconds after a log's last line in which macOS may still write the run's report
+HOST_BUILD_LOGS = frozenset({'pso_prebuild.log', 'pso_offline_mac.log', 'pso_prewarm_mac.log', 'nro_capture.log'})
 SYSTEM_REPORTS = '/Library/Logs/DiagnosticReports'
 
 # The allow-list: the only things this script reads into the bundle. Anything else (RomFS, NSO, NSP, NCA, .metallib, .metal, shader .json, saves, pso_*, screenshots, keys)
@@ -37,7 +40,8 @@ ALLOWED = (
     'the file given with --ios-log (a text file other than .keys)',
     '~/Library/Logs/DiagnosticReports/ crash reports (.ips, .crash) of dmhost or the app, the newest 3 of the last 7 days',
     '/Library/Logs/DiagnosticReports/ and ~/Library/Logs/DiagnosticReports/ GPU fault reports (gpuEvent-<process>-*.ips) of dmhost or the app written during this game\'s last two Mac app runs (with no Mac app log, of the last 7 days, marked as not matched), the newest 10',
-    'Info.plist of the app (a few keys, or of a matching Mac .app directly in the NSP folder for its commit and shader chain stamps), game.tsv of the profile (name and build rows), dm/gfx/nvn/dmsh_chain.h, the names of the b-<V> folders in the app\'s Contents/Resources/msl/ or the build\'s shader/, shader/cache/ and shader/ios/',
+    '/Library/Logs/DiagnosticReports/ and ~/Library/Logs/DiagnosticReports/ Metal compiler crash reports (MTLCompilerService-*.ips) whose responsible process is dmhost or the app: those of this app\'s coalition, and of a host run another way during this game\'s last two Mac app runs or its build\'s host steps (with neither, of the last 7 days, marked as not matched), the newest 5',
+    'Info.plist of the app (a few keys, or of a matching Mac .app directly in the NSP folder for its commit and shader chain stamps), game.tsv of the profile (name and build rows), dm/gfx/nvn/dmsh_chain.h, the names of the b-<V> folders in the app\'s ShaderLibraries bundle (or Contents/Resources/msl/) or the build\'s shader/, shader/cache/ and shader/ios/',
 )
 
 HEX = r'[0-9a-fA-F]'
@@ -46,6 +50,7 @@ KEY_LINE = re.compile(rf'(?i)key\w*[\s=:"\'\[\],]*{HEX}{{32,}}')
 KEY_LINE2 = re.compile(rf'(?i)(?:title|master|prod|common|aes|kek|rights)[\w ]*[=:]\s*"?{HEX}{{32,}}\b')   # "titlekek_source = <hex>" and the like
 SECRET_NAME = re.compile(r'(?i)(key|secret|token|password)')
 BUILD_LINE = re.compile(r'^\[dm\] build: commit ([^,\r\n]+), shader chain ([0-9a-fA-F]+)(?:, profile ([0-9a-fA-F]{16}))?\s*$', re.M)
+MODS_LINE = re.compile(r'^\[dm\] (?:\[RED\] )?mods: .*$', re.M)   # the host's start-up list of the run's mods (dm/host/hle_mods.c)
 
 
 def redact(text, home):
@@ -165,17 +170,22 @@ def shader_dirs(app, build):
     """Available library names only (a folder b-<chain>/ or its image b-<chain>.img, which dmsh_build.py writes); a build may retain several old chains, so none establishes the chain the player ran."""
     root = app if app else build
     app_root = app.resolve() if app else None
-    dirs = [app / 'Contents/Resources/msl'] if app else [build / s for s in ('shader', 'shader/cache', 'shader/ios')] if build else []
+    if app:
+        bundle_msl = app / 'Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl'
+        dirs = [bundle_msl, app / 'Contents/Resources/msl']
+    else:
+        dirs = [build / s for s in ('shader', 'shader/cache', 'shader/ios')] if build else []
     found = []
     for d in dirs:
-        if d.is_symlink():
-            # Packed Mac apps link Contents/Resources/msl into Contents/PlugIns/ShaderLibraries.bundle; follow only symlinks that stay inside the app.
+        if app_root:
+            # Stay inside the app bundle (older packed Mac apps linked Contents/Resources/msl into ShaderLibraries.bundle).
             try:
-                if not app_root or not d.resolve().is_relative_to(app_root): continue
+                if not d.resolve().is_relative_to(app_root): continue
             except OSError: continue
         if not d.is_dir(): continue
         found.extend(p.relative_to(root).as_posix() for p in d.iterdir()
                      if not p.is_symlink() and ((p.is_dir() and re.fullmatch(r'b-[0-9a-f]+', p.name)) or (p.is_file() and re.fullmatch(r'b-[0-9a-f]+\.img', p.name))))
+        if app and found: break
     return sorted(found)
 
 
@@ -225,14 +235,32 @@ def crash_reports(home, names, now=None):
     return sorted(items, key=lambda p: p.stat().st_mtime, reverse=True)[:CRASH_MAX]
 
 
+def _log_window(path):
+    try: st = path.lstat()
+    except OSError: return None
+    if not stat.S_ISREG(st.st_mode): return None
+    return (min(getattr(st, 'st_birthtime', st.st_mtime), st.st_mtime), st.st_mtime + GPU_EVENT_MARGIN)
+
+
 def run_windows(home, tid):
     """(start, end) of this title's last two Mac app runs, from the two logs the launcher keeps: it starts a new file at each start. Every packed app's process is called nxnative and its host dmhost,
     so a report's name does not say which game it is of, and its time is what tells them apart"""
     out = []
     for name in (f'{tid}.log', f'{tid}.prev.log'):
-        try: st = (Path(home) / 'Library/Logs/nxnative' / name).stat()
-        except OSError: continue
-        out.append((min(getattr(st, 'st_birthtime', st.st_mtime), st.st_mtime), st.st_mtime + GPU_EVENT_MARGIN))
+        w = _log_window(Path(home) / 'Library/Logs/nxnative' / name)
+        if w: out.append(w)
+    return out
+
+
+def build_windows(build):
+    """(start, end) of the NSP script's host-running step logs in build/logs (pso_prebuild.log, pso_offline_mac.log, legacy pso_prewarm_mac.log, nro_capture.log),
+    which invoke dmhost outside any Mac app run; non-host steps such as dmsh_build.log are excluded so parallel title builds do not cross-attribute Terminal runs"""
+    out = []
+    if not build: return out
+    ld = Path(build) / 'logs'
+    for name in sorted(HOST_BUILD_LOGS):
+        w = _log_window(ld / name)
+        if w: out.append(w)
     return out
 
 
@@ -260,6 +288,46 @@ def gpu_event_reports(home, names, system=None, now=None, windows=()):
     return [p for _, p in kept[:GPU_EVENT_MAX]], len(items) - len(kept)
 
 
+RESPONSIBLE = re.compile(r'"responsibleProc"\s*:\s*"([^"]*)"')
+COALITION = re.compile(r'"coalitionName"\s*:\s*"([^"]*)"')
+
+
+def compiler_reports(home, names, system=None, now=None, windows=(), bundle_id=None):
+    """the reports macOS writes when its Metal compiler service crashes compiling for the host (MTLCompilerService-*.ips, from the system's folder and the user's, of the last
+    CRASH_DAYS days). The service is a process of its own, so its report is named after it; the body's responsibleProc names the process it compiled for and coalitionName the
+    app that launched it. A report whose coalition is this app (bundle_id) is this game's; one of another packed app (org.nxnative.*) is not; one of the host run another way (a
+    terminal's coalition) counts when written during one of windows, or with no windows at all, of the last CRASH_DAYS days, not matched.
+    Returns ([(path, matched)] the newest COMPILER_MAX, how many the windows left out, how many past the cap)"""
+    now = datetime.datetime.now().timestamp() if now is None else now
+    system = SYSTEM_REPORTS if system is None else system
+    want = {n for n in names if n}
+    if not want: return [], 0, 0
+    mine = (bundle_id or '').lower()
+    by_name = {}
+    for d in (Path(system), Path(home) / 'Library/Logs/DiagnosticReports'):
+        try: entries = list(d.iterdir())
+        except OSError: continue
+        for p in entries:
+            if p.suffix != '.ips' or not p.name.startswith('MTLCompilerService-'): continue
+            try: st = p.lstat()
+            except OSError: continue
+            if not stat.S_ISREG(st.st_mode) or now - st.st_mtime > CRASH_DAYS * 86400: continue
+            try:
+                with open(p, 'rb') as f: head = f.read(COMPILER_HEAD).decode('utf-8', 'replace')
+            except OSError: continue
+            m, c = RESPONSIBLE.search(head), COALITION.search(head)
+            if not m or m.group(1) not in want: continue   # another process's compile (Xcode, a browser)
+            coal = c.group(1).lower() if c else ''
+            if coal.startswith('org.nxnative.') and coal != mine: continue   # another packed game's host
+            prev = by_name.get(p.name)
+            if prev is None or st.st_mtime > prev[0]: by_name[p.name] = (st.st_mtime, p, bool(mine) and coal == mine)
+    items = list(by_name.values())
+    if windows: kept = [(mt, p, True) for mt, p, own in items if own or any(a <= mt <= b for a, b in windows)]
+    else: kept = [(mt, p, own) for mt, p, own in items]
+    kept.sort(key=lambda x: x[0], reverse=True)
+    return [(p, ok) for _, p, ok in kept[:COMPILER_MAX]], len(items) - len(kept), max(0, len(kept) - COMPILER_MAX)
+
+
 def log_provenance(text):
     """(commit, chain) from the last host startup line ("[dm] build: commit …, shader chain …") in a collected log, or (None, None)"""
     if not text: return None, None
@@ -268,6 +336,14 @@ def log_provenance(text):
     c = matches[-1].group(1).strip()
     commit = None if not c or c.lower() in ('not recorded', 'unknown') else c
     return commit, matches[-1].group(2)
+
+
+def log_mods(text):
+    """The "mods:" lines of the last host start in a collected log (after its "build:" line), or None when that start logged none (a host from before the list)"""
+    if not text: return None
+    starts = list(BUILD_LINE.finditer(text))
+    lines = [m.group(0).rstrip() for m in MODS_LINE.finditer(text, starts[-1].end() if starts else 0)]
+    return lines or None
 
 
 def info_plist(app, b):
@@ -318,19 +394,28 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
         b.notes.append('NSP script logs: skipped, no NSP folder given')
     exe = [e for e in (plist.get('CFBundleExecutable'), 'dmhost') if e]
     cr = crash_reports(home, exe)
-    if not cr: b.notes.append('Crash reports: none of dmhost or the app in the last 7 days')
+    if not cr: b.notes.append('Crash reports of dmhost or the app itself: none in the last 7 days')
     for p in cr: b.add_file(f'crash/{p.name}', p, f'crash report {p.name}')
     windows = run_windows(home, tid)
     gpu, other = gpu_event_reports(home, exe, system_reports, windows=windows)
     for p in gpu: b.add_file(f'crash/{p.name}', p, f'GPU fault report {p.name}' + ('' if windows else ' (not matched to this game: it has no Mac app log)'))
     if other: b.notes.append(f"GPU fault reports: {other} from outside this game's last two Mac app runs left out")
+    comp_windows = windows + build_windows(build)
+    comp, other, more = compiler_reports(home, exe, system_reports, windows=comp_windows, bundle_id=bundle_id)
+    for p, ok in comp: b.add_file(f'crash/{p.name}', p, f'Metal compiler crash report {p.name}' + ('' if ok else ' (not matched to this game: it has no Mac app or build log)'))
+    if other: b.notes.append(f"Metal compiler crash reports: {other} from outside this game's last two Mac app runs and its build left out")
+    if more:
+        scope = 'of these runs' if comp_windows else f'from the last {CRASH_DAYS} days'
+        b.notes.append(f'Metal compiler crash reports: {more} more {scope} left out (the newest {COMPILER_MAX} taken)')
 
     # settings
     prefs = read_prefs(bundle_id)
     pl = [f'{k} = {v}' for k, v in prefs.items()]
     dm_env = [f'{k}={v}' for k, v in sorted(os.environ.items()) if k.startswith('DM_') and not SECRET_NAME.search(k)]
     log_arc = ios_arc if ios_arc else (f'logs/mac-app/{tid}.log' if f'logs/mac-app/{tid}.log' in b.files else f'logs/mac-app/{tid}.prev.log' if f'logs/mac-app/{tid}.prev.log' in b.files else None)
-    log_commit, log_chain = (None, None) if app else log_provenance(b.files.get(log_arc) if log_arc else None)
+    log_text = b.files.get(log_arc) if log_arc else None
+    log_commit, log_chain = (None, None) if app else log_provenance(log_text)
+    mods = log_mods(log_text)
     has_log_stamp = bool(log_commit or log_chain)
     bdirs = shader_dirs(stamped, build)
     source = 'iPhone log' if ios_arc and not app else 'app' if stamped else 'build' if build else 'target'
@@ -349,6 +434,8 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
     dev = device()
 
     def block(lines): return '```\n' + '\n'.join(lines) + '\n```' if lines else 'none'
+    mods_text = ([f'Mods in the run (its "mods:" lines, logged by {log_arc}):', block(mods)] if mods else
+                 [f'Mods in the run: not recorded by {log_arc} (a host from before its "mods:" lines, or a run that ended before them)' if log_text is not None else 'Mods in the run: no run log collected'])
     kind = 'Mac app (--platform mac-app)' if app else None
     r = ['# nxnative bug report data', '',
          f'Made by scripts/bug_report.py on {datetime.date.today().isoformat()}. Paste the sections into the bug form; attach this file.', '',
@@ -359,7 +446,7 @@ def collect(target, ios_log=None, home=None, total_cap=TOTAL_CAP, file_cap=FILE_
          '## Device and OS'] + [f'{k}: {v}' for k, v in dev.items()] + ['', '## Settings and environment overrides',
          'Player env.txt (Application Support):', block(env_text.splitlines() if env_text else []),
          'Bundled env.txt (Contents/Resources/dm/env.txt):', block(bundled_env.splitlines() if bundled_env else []),
-         'Saved choices:', block(pl), 'DM_* in the terminal this script ran in:', block(dm_env), '',
+         'Saved choices:', block(pl), 'DM_* in the terminal this script ran in:', block(dm_env)] + mods_text + ['',
          '## Logs and files included'] + [f'- {n}' for n in b.notes] + ['', 'Nothing here contains game files or keys.', '']
     text = '\n'.join(r)
     # env.txt and report.md go through the same redaction as the files

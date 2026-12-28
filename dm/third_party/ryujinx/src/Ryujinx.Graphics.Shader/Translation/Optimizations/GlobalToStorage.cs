@@ -7,9 +7,10 @@ using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
 namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 {
-    static class GlobalToStorage
+    static partial class GlobalToStorage
     {
         private const int DriverReservedCb = 0;
+        private const int ShaderConstantsCb = 1;
         private const int PushCb = 24;   // NVN2 push constants (dm/gfx/nvn/dmsh_abi.h DMSH_PUSH_BANK)
 
         // A constant buffer that holds buffer addresses: the driver's (c0: storage and uniform entries) and NVN2's push constants (c24: the buffer entries a game pushes)
@@ -83,11 +84,19 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public readonly bool Ampere;
 
             public readonly bool RawOnly;
+            public readonly bool HasEmbeddedConstants;
 
-            // nxnative: whether the shader contains any global memory store or atomic (needs gmem_idx in the shared raw cache for gmem_log)
+            // nxnative: whether the shader contains any global memory store or atomic (needs gmem_idx for gmem_log)
             public readonly bool HasGlobalWrite;
 
-            public GtsContext(HelperFunctionManager hfm, bool ampere, bool rawOnly, bool hasGlobalWrite)
+            // nxnative: entry block + LCD hoist block for UnifiedHdr (including zbLo, zbHi) for raw ops & LoadRawOff sites
+            public BasicBlock EntryBlock;
+            public BasicBlock UnifiedHdrBlock;
+            public UnifiedHdr? HoistedUnifiedHdr;
+            public Operand HoistedZbLo;
+            public Operand HoistedZbHi;
+
+            public GtsContext(HelperFunctionManager hfm, bool ampere, bool rawOnly, bool hasGlobalWrite, bool hasEmbeddedConstants)
             {
                 _entries = [];
                 _sharedEntries = new Dictionary<LsKey, Dictionary<uint, SearchResult>>();
@@ -95,6 +104,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 RawOnly = rawOnly;
                 Ampere = ampere;
                 HasGlobalWrite = hasGlobalWrite;
+                HasEmbeddedConstants = hasEmbeddedConstants;
             }
 
             // nxnative: the function that finds a raw access's pool table entry past the last one it chose (GetRawFindFunction), -1 before the first
@@ -102,14 +112,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             public int AddRawFindFunction(Function function) => _hfm.AddFunction(function);
 
-            // nxnative: the raw vector load helpers by word count (TryGenerateRawStorageOp), kept apart from _entries, where a scalar load would find them
-            public readonly Dictionary<int, int> RawVectorFunctions = [];
+            // nxnative: same-base raw global load coalescing helpers and group table (BuildRawCoalesceGroups)
+            public int RawBaseFunction = -1;
+            public int RawBaseFastFunction = -1;
+            public int RawInvBaseFunction = -1;
+            public readonly Dictionary<(StorageKind, int, bool), int> RawOffFunctions = [];
+            public readonly Dictionary<Operation, RawCoalesceMember> RawCoalesced = [];
+            public readonly Dictionary<Operation, LoopInvBase> RawInvBaseByOp = [];
 
-            public int AddRawVectorFunction(int count, Function function)
+            public int AddRawHelperFunction(Function function) => _hfm.AddFunction(function);
+
+            // nxnative: hoisted-UnifiedHdr raw helpers (scalar & vector, optional loop-invariant base fast path), kept apart from _entries so multi-target rawFallback never collides
+            public readonly Dictionary<(Instruction, StorageKind, int, bool), int> RawHoistedFunctions = [];
+
+            public int AddRawHoistedFunction(Instruction inst, StorageKind kind, int count, bool fastInvBase, Function function)
             {
                 int functionId = _hfm.AddFunction(function);
 
-                RawVectorFunctions[count] = functionId;
+                RawHoistedFunctions[(inst, kind, count, fastInvBase)] = functionId;
 
                 return functionId;
             }
@@ -242,32 +262,127 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
         }
 
+        // nxnative: a group of pure raw global loads sharing one base pointer (baseLo, baseHi, optional dynOff & dynMask) with constant byte offsets within 4 KiB.
+        // Because every gmem_map entry is 4 KiB page-aligned, a <= 4 KiB window crosses at most one entry boundary (at most two entries).
+        // One dmsh_raw_base call at the dominating anchor (or lowest common dominator / loop preheader block) resolves (h0, h1, split) with zero-bank miss pointers;
+        // every member load executes inline with zero noinline calls.
+        private sealed class RawCoalesceGroup
+        {
+            public readonly Operand BaseLo;
+            public readonly Operand BaseHi;
+            public readonly Operand DynOff;
+            public readonly int DynMask;
+            public readonly int MinOff;
+            public readonly int MaxOff;
+            public readonly int MaxEnd;
+            public readonly Operation Anchor;
+            public readonly BasicBlock AnchorBlock;
+            public BasicBlock HoistBlock;
+            public readonly bool ReconstructBindlessBase;
+            public int MemberCount;
+            public LoopInvBase InvBase;
+
+            public Operand H0Lo;
+            public Operand H0Hi;
+            public Operand H1Lo;
+            public Operand H1Hi;
+            public Operand Split;
+
+            public RawCoalesceGroup(
+                Operand baseLo,
+                Operand baseHi,
+                Operand dynOff,
+                int dynMask,
+                int minOff,
+                int maxOff,
+                int maxEnd,
+                Operation anchor,
+                BasicBlock anchorBlock,
+                BasicBlock hoistBlock = null,
+                bool reconstructBindlessBase = false)
+            {
+                BaseLo = baseLo;
+                BaseHi = baseHi;
+                DynOff = dynOff;
+                DynMask = dynMask;
+                MinOff = minOff;
+                MaxOff = maxOff;
+                MaxEnd = maxEnd;
+                Anchor = anchor;
+                AnchorBlock = anchorBlock;
+                HoistBlock = hoistBlock;
+                ReconstructBindlessBase = reconstructBindlessBase;
+            }
+        }
+
+        private readonly struct RawCoalesceMember
+        {
+            public readonly RawCoalesceGroup Group;
+            public readonly int OrigOffset;
+
+            public RawCoalesceMember(RawCoalesceGroup group, int origOffset)
+            {
+                Group = group;
+                OrigOffset = origOffset;
+            }
+
+            public int Delta => OrigOffset - Group.MinOff;
+        }
+
+        public static bool HasGlobalWrites(ControlFlowGraph[] graphs)
+        {
+            return graphs.SelectMany(graph => graph.Blocks).SelectMany(block => block.Operations).Any(node =>
+                node is Operation operation && IsGlobalMemory(operation.StorageKind) &&
+                (operation.Inst == Instruction.Store || operation.Inst.IsAtomic()));
+        }
+
         public static void RunPass(
             HelperFunctionManager hfm,
             BasicBlock[] blocks,
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             TargetLanguage targetLanguage,
-            bool ampere)
+            bool ampere,
+            bool hasGlobalWrite)
         {
-            bool hasGlobalWrite = false;
+            GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryRawGlobalMemory(), hasGlobalWrite, gpuAccessor.QueryConstantBuffer1Size() != 0)
+            {
+                EntryBlock = blocks.Length > 0 ? blocks[0] : null,
+            };
+
+            // Pre-collect SharedMemory/LocalMemory base-address stores so FindUniqueBaseAddressCb has complete visibility during raw coalescing discovery.
             foreach (BasicBlock block in blocks)
             {
                 for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
                 {
-                    if (node.Value is Operation op && IsGlobalMemory(op.StorageKind) && (op.Inst == Instruction.Store || op.Inst.IsAtomic()))
+                    if (node.Value is Operation operation &&
+                        operation.Inst == Instruction.Store &&
+                        (operation.StorageKind == StorageKind.SharedMemory ||
+                         operation.StorageKind == StorageKind.LocalMemory))
                     {
-                        hasGlobalWrite = true;
-                        break;
+                        if (TryGetMemoryOffsets(operation, out LsMemoryType type, out Operand baseOffset, out int constOffset))
+                        {
+                            Operand value = operation.GetSource(operation.SourcesCount - 1);
+
+                            SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, value, needsOffset: false);
+                            if (result.Found)
+                            {
+                                uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
+                                gtsContext.AddMemoryTargetCb(type, baseOffset, constOffset, targetCb, result);
+                            }
+                        }
                     }
-                }
-                if (hasGlobalWrite)
-                {
-                    break;
                 }
             }
 
-            GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryRawGlobalMemory(), hasGlobalWrite);
+            // Apple's M1/M2 (G13/G14) mesh backend miscompiles coalesced raw loads (dmsh_raw_base) even with the 1-entry cache
+            // and optnone (#3524: Ocarina of Time f85bb2e8d78b864c flat distant trees), while compute/graphics stages stay clean.
+            // Skip raw load coalescing on native Ampere task/mesh stages (QueryAmpereStageMemory() != null).
+            if (gpuAccessor.QueryAmpereStageMemory() == null)
+            {
+                BuildRawCoalesceGroups(gtsContext, blocks);
+            }
+            ComputeUnifiedHdrBlock(gtsContext, blocks);
 
             foreach (BasicBlock block in blocks)
             {
@@ -309,26 +424,6 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                             node = nextNode;
                         }
                     }
-                    else if (operation.Inst == Instruction.Store &&
-                        (operation.StorageKind == StorageKind.SharedMemory ||
-                        operation.StorageKind == StorageKind.LocalMemory))
-                    {
-                        // The NVIDIA compiler can sometimes use shared or local memory as temporary
-                        // storage to place the base address and size on, so we need
-                        // to be able to find such information stored in memory too.
-
-                        if (TryGetMemoryOffsets(operation, out LsMemoryType type, out Operand baseOffset, out int constOffset))
-                        {
-                            Operand value = operation.GetSource(operation.SourcesCount - 1);
-
-                            SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, value, needsOffset: false);
-                            if (result.Found)
-                            {
-                                uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
-                                gtsContext.AddMemoryTargetCb(type, baseOffset, constOffset, targetCb, result);
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -359,8 +454,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             LinkedListNode<INode> node)
         {
             Operation operation = node.Value as Operation;
+
+            if (gtsContext.RawCoalesced.TryGetValue(operation, out RawCoalesceMember member))
+            {
+                return GenerateCoalescedRawLoad(gtsContext, resourceManager, gpuAccessor, node, operation, member);
+            }
+
             Operand globalAddress = operation.GetSource(0);
-            SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, globalAddress, needsOffset: true);
+            Operand globalAddressHigh = operation.GetSource(1);
+            SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, globalAddress, needsOffset: true, globalAddressHigh);
 
             if (result.Found)
             {
@@ -441,14 +543,40 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     return null;
                 }
 
-                if (raw &&
-                    operation.Inst == Instruction.Load &&
-                    operation.StorageKind == StorageKind.GlobalMemory &&
-                    operation.GlobalVectorCount > 1 &&
-                    operation.GlobalVectorWord == 0 &&
-                    TryGetRawVectorFunction(gtsContext, resourceManager, gpuAccessor, operation, out int vectorFunctionId))
+                if (raw)
                 {
-                    return GenerateRawVectorLoad(resourceManager, node, operation, vectorFunctionId);
+                    UnifiedHdr? extraHdr = null;
+                    LoopInvBase extraInvBase = null;
+                    if (resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, 0, write: false, out int mapBinding))
+                    {
+                        extraHdr = EnsureHoistedUnifiedHdr(gtsContext, mapBinding, node);
+                        if (gtsContext.RawInvBaseByOp.TryGetValue(operation, out LoopInvBase invBase))
+                        {
+                            EnsureLoopInvBaseEmitted(gtsContext, resourceManager, mapBinding, invBase, node);
+                            extraInvBase = invBase;
+                        }
+                    }
+
+                    if (operation.Inst == Instruction.Load &&
+                        operation.StorageKind == StorageKind.GlobalMemory &&
+                        operation.GlobalVectorCount > 1 &&
+                        operation.GlobalVectorWord == 0 &&
+                        TryGetRawVectorFunction(gtsContext, resourceManager, gpuAccessor, operation, extraInvBase != null, out int vectorFunctionId))
+                    {
+                        return GenerateRawVectorLoad(resourceManager, node, operation, vectorFunctionId, extraHdr, extraInvBase);
+                    }
+
+                    if (operation.Inst == Instruction.Store &&
+                        operation.StorageKind == StorageKind.GlobalMemory &&
+                        operation.GlobalVectorCount > 1 &&
+                        operation.GlobalVectorWord == 0 &&
+                        TryFindRawVectorStoreFollowers(node, operation, out LinkedListNode<INode>[] storeFollowers) &&
+                        TryGetRawVectorFunction(gtsContext, resourceManager, gpuAccessor, operation, extraInvBase != null, out int vectorStoreFunctionId))
+                    {
+                        return GenerateRawVectorStore(node, operation, storeFollowers, vectorStoreFunctionId, extraHdr, extraInvBase);
+                    }
+
+                    return GenerateCallStorageOp(node, operation, null, functionId, extraHdr, extraInvBase);
                 }
 
                 return GenerateCallStorageOp(node, operation, null, functionId);
@@ -459,12 +587,23 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // the other words in the shader's gmem_vec local memory; the loads of those words, which follow in the block, read them from there right after the call. A word whose
         // load is gone (unused) is not read. The scan stops at any other memory access or call, so nothing writes gmem_vec in between, and at a word of another LDG
         // (GlobalVectorGroup): with this load's later words unused and the next LDG's word 0 unused too, that LDG's word would otherwise read this one's gmem_vec
-        private static LinkedListNode<INode> GenerateRawVectorLoad(ResourceManager resourceManager, LinkedListNode<INode> node, Operation operation, int functionId)
+        private static LinkedListNode<INode> GenerateRawVectorLoad(
+            ResourceManager resourceManager,
+            LinkedListNode<INode> node,
+            Operation operation,
+            int functionId,
+            UnifiedHdr? extraHdr = null,
+            LoopInvBase extraInvBase = null)
+        {
+            node = GenerateCallStorageOp(node, operation, null, functionId, extraHdr, extraInvBase);   // the first word's load, now a copy of the call's result
+            ReplaceRawVectorFollowers(resourceManager, node, operation);
+            return node;
+        }
+
+        private static void ReplaceRawVectorFollowers(ResourceManager resourceManager, LinkedListNode<INode> node, Operation operation)
         {
             int count = operation.GlobalVectorCount;
             int vectorMemoryId = resourceManager.GetRawVectorMemory();
-
-            node = GenerateCallStorageOp(node, operation, null, functionId);   // the first word's load, now a copy of the call's result
 
             LinkedListNode<INode> insertAfter = node;
 
@@ -511,8 +650,100 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     break;
                 }
             }
+        }
 
-            return node;
+        // nxnative: collect all follower words (1 .. count - 1) of a 64- or 128-bit raw global store (STG.64 / STG.128) in the same basic block.
+        // Stops at any intervening memory access, call, barrier or atomic so store ordering is preserved.
+        private static bool TryFindRawVectorStoreFollowers(
+            LinkedListNode<INode> node,
+            Operation operation,
+            out LinkedListNode<INode>[] followers)
+        {
+            int count = operation.GlobalVectorCount;
+            followers = new LinkedListNode<INode>[count - 1];
+            int expectedWord = 1;
+
+            for (LinkedListNode<INode> next = node.Next; next != null; next = next.Next)
+            {
+                if (next.Value is not Operation follower)
+                {
+                    continue;
+                }
+
+                if (follower.Inst == Instruction.Store &&
+                    follower.StorageKind == StorageKind.GlobalMemory &&
+                    follower.GlobalVectorCount == count &&
+                    follower.GlobalVectorGroup == operation.GlobalVectorGroup &&
+                    follower.GlobalVectorWord == expectedWord)
+                {
+                    followers[expectedWord - 1] = next;
+                    expectedWord++;
+
+                    if (expectedWord == count)
+                    {
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                if (follower.GlobalVectorCount != 0 ||
+                    follower.StorageKind != StorageKind.None ||
+                    follower.Inst == Instruction.Call ||
+                    follower.Inst == Instruction.Barrier ||
+                    follower.Inst == Instruction.MemoryBarrier ||
+                    follower.Inst.IsAtomic())
+                {
+                    return false;
+                }
+            }
+
+            return false;
+        }
+
+        private static LinkedListNode<INode> GenerateRawVectorStore(
+            LinkedListNode<INode> node,
+            Operation operation,
+            LinkedListNode<INode>[] followers,
+            int functionId,
+            UnifiedHdr? extraHdr = null,
+            LoopInvBase extraInvBase = null)
+        {
+            int count = operation.GlobalVectorCount;
+            int baseLen = 3 + count;
+            int extraLen = (extraHdr.HasValue ? UnifiedHdrWordCount : 0) + (extraInvBase != null ? 7 : 0);
+            Operand[] sources = new Operand[baseLen + extraLen];
+            sources[0] = Const(functionId);
+            sources[1] = operation.GetSource(0);
+            sources[2] = operation.GetSource(1);
+            sources[3] = operation.GetSource(2);
+
+            for (int k = 0; k < followers.Length; k++)
+            {
+                sources[4 + k] = ((Operation)followers[k].Value).GetSource(2);
+            }
+
+            int pos = baseLen;
+            if (extraHdr.HasValue)
+            {
+                extraHdr.Value.CopyTo(sources, ref pos);
+            }
+            if (extraInvBase != null)
+            {
+                extraInvBase.CopyTo(sources, ref pos, includeMapIdx: true);
+            }
+
+            Operation callOp = new(Instruction.Call, null, sources);
+            LinkedListNode<INode> lastFollower = followers[^1];
+            LinkedListNode<INode> callNode = lastFollower.List.AddBefore(lastFollower, callOp);
+
+            Utils.DeleteNode(node, operation);
+            foreach (LinkedListNode<INode> followerNode in followers)
+            {
+                Utils.DeleteNode(followerNode, (Operation)followerNode.Value);
+            }
+
+            return callNode;
         }
 
         private static bool TryGetRawVectorFunction(
@@ -520,16 +751,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             Operation operation,
+            bool fastInvBase,
             out int functionId)
         {
             int count = operation.GlobalVectorCount;
+            var key = (operation.Inst, operation.StorageKind, count, fastInvBase);
 
-            if (gtsContext.RawVectorFunctions.TryGetValue(count, out functionId))
+            if (gtsContext.RawHoistedFunctions.TryGetValue(key, out functionId))
             {
                 return true;
             }
 
-            return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, count);
+            return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, count, hoistedHdr: true, fastInvBase: fastInvBase);
         }
 
         private static bool CanUseInlineStorageOp(Operation operation, TargetLanguage targetLanguage)
@@ -591,11 +824,19 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return newNode;
         }
 
-        private static LinkedListNode<INode> GenerateCallStorageOp(LinkedListNode<INode> node, Operation operation, Operand offset, int functionId)
+        private static LinkedListNode<INode> GenerateCallStorageOp(
+            LinkedListNode<INode> node,
+            Operation operation,
+            Operand offset,
+            int functionId,
+            UnifiedHdr? extraHdr = null,
+            LoopInvBase extraInvBase = null)
         {
             // Generate call to a helper function that will perform the storage buffer operation.
 
-            Operand[] sources = new Operand[operation.SourcesCount - 1 + (offset == null ? 2 : 1)];
+            int baseLen = operation.SourcesCount - 1 + (offset == null ? 2 : 1);
+            int extraLen = (extraHdr.HasValue ? UnifiedHdrWordCount : 0) + (extraInvBase != null ? 7 : 0);
+            Operand[] sources = new Operand[baseLen + extraLen];
 
             sources[0] = Const(functionId);
 
@@ -618,6 +859,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 {
                     sources[srcIndex + 1] = operation.GetSource(srcIndex);
                 }
+            }
+
+            int pos = baseLen;
+            if (extraHdr.HasValue)
+            {
+                extraHdr.Value.CopyTo(sources, ref pos);
+            }
+            if (extraInvBase != null)
+            {
+                extraInvBase.CopyTo(sources, ref pos, includeMapIdx: true);
             }
 
             bool returnsValue = operation.Dest != null;
@@ -738,7 +989,26 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             HashSet<PhiNode> visited = [];
             List<uint> targetCbs = [];
             raw = false;
-            bool untraced = false;   // nxnative: a source of the address traced to no storage buffer (below)
+            bool untraced = false;   // nxnative: at least one source needs a raw pool lookup
+
+            void AddTarget(SearchResult result)
+            {
+                // A plain pointer in a game's uniform buffer has no size word by contract. Using the next
+                // word as its size can make this range claim an address from a different buffer.
+                // Acceleration structure addresses in c[0][0x900..0x9ff] (DMSH_C0_AS) are also raw pool addresses, not storage buffer descriptors.
+                if ((!result.Handle && !IsAddressCb(result.SbCbSlot)) ||
+                    (result.SbCbSlot == DriverReservedCb && result.SbCbOffset >= (0x900 / 4)))
+                {
+                    untraced = true;
+                    return;
+                }
+
+                uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
+                if (!targetCbs.Contains(targetCb))
+                {
+                    targetCbs.Add(targetCb);
+                }
+            }
 
             Operand globalAddress = operation.GetSource(0);
 
@@ -763,11 +1033,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
             else
             {
-                SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: false);
+                SearchResult result = FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: false, operation.GetSource(1));
 
                 if (result.Found)
                 {
-                    targetCbs.Add(PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle));
+                    AddTarget(result);
                 }
             }
 
@@ -782,12 +1052,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     if (result.Found)
                     {
-                        uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
-
-                        if (!targetCbs.Contains(targetCb))
-                        {
-                            targetCbs.Add(targetCb);
-                        }
+                        AddTarget(result);
                     }
                     else if (phiSource.AsgOp is PhiNode phi2)
                     {
@@ -838,14 +1103,20 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 FindPointerSite(resourceManager, gpuAccessor, operation);
             }
 
+            if (targetCbs.Count == 0)
+            {
+                bool fastInvBase = gtsContext.RawInvBaseByOp.ContainsKey(operation);
+                var rawKey = (operation.Inst, operation.StorageKind, 1, fastInvBase);
+                if (gtsContext.RawHoistedFunctions.TryGetValue(rawKey, out functionId))
+                {
+                    return true;
+                }
+                return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId, 1, hoistedHdr: true, fastInvBase: fastInvBase);
+            }
+
             if (gtsContext.TryGetFunctionId(operation, isMultiTarget: true, targetCbs, out functionId))
             {
                 return true;
-            }
-
-            if (targetCbs.Count == 0)
-            {
-                return TryGenerateRawStorageOp(gtsContext, resourceManager, gpuAccessor, operation, out functionId);
             }
 
             int inArgumentsCount = 2;
@@ -996,11 +1267,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         // nxnative: the memory pool table the host binds for raw global memory (dmsh_abi.h DMSH_GMEM_MAP_*): a storage buffer reserved under this sentinel constant buffer
         // slot, which no constant buffer of the game has (dmsh_build.py turns it into DMSH_KIND_GMEM_MAP). 1 << GmemMapLog2 entries of GmemMapEntryWords words each,
-        // {start lo, start hi, end lo, end hi, delta lo, delta hi, hint, span}, sorted by start; entry 0 is empty (start 0, end 0) and unused entries start at ~0
+        // {start lo, start hi, end lo, end hi, delta lo, delta hi, reserved, span}, followed at GmemRadixWord by a 4-level (9+9+9+9) page-table radix directory
         public const int GmemMapCbSlot = 0xff;
-        private const int GmemMapLog2 = 13;
+        private const int GmemMapLog2 = 14;
         private const int GmemMapEntryWords = 8;
-        private const int GmemHintShift = 21;
 
         // nxnative: the write log (dmsh_abi.h DMSH_GMEM_LOG_*), reserved under the same sentinel slot at offset 1: a bitmap of the table entries the stores and atomics wrote through. The host
         // cannot know where a store through a loaded pointer lands before the GPU runs it, and it only wants the pools. Read first: a bit is set once, so nearly every store of a shader
@@ -1017,7 +1287,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             IGpuAccessor gpuAccessor,
             Operation operation,
             out int functionId,
-            int vectorCount = 1)
+            int vectorCount = 1,
+            bool hoistedHdr = false,
+            bool fastInvBase = false)
         {
             functionId = 0;
 
@@ -1044,70 +1316,83 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             resourceManager.Properties.UsesPhysicalPointers = true;
 
-            int inArgumentsCount = 2;
+            int baseArgs = 2;
 
             if (operation.Inst == Instruction.AtomicCompareAndSwap)
             {
-                inArgumentsCount = 4;
+                baseArgs = 4;
             }
-            else if (operation.Inst == Instruction.Store || operation.Inst.IsAtomic())
+            else if (operation.Inst == Instruction.Store)
             {
-                inArgumentsCount = 3;
+                baseArgs = 2 + vectorCount;
             }
+            else if (operation.Inst.IsAtomic())
+            {
+                baseArgs = 3;
+            }
+
+            int inArgumentsCount = baseArgs + (hoistedHdr ? UnifiedHdrWordCount : 0) + (fastInvBase ? 7 : 0);
 
             EmitterContext context = new();
 
             Operand addrLow = Argument(0);
             Operand addrHigh = Argument(1);
+            Operand wordLow = isSmall ? context.BitwiseAnd(addrLow, Const(~3)) : addrLow;
+            int accessBytes = isSmall ? 4 : RawAccessBytes(operation.StorageKind, vectorCount);
 
-            Operand MapWord(Operand entry, int word)
-            {
-                return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
-            }
-
-            int[] cache = resourceManager.GetRawCacheMemory(gtsContext.HasGlobalWrite);
-            Operand baseLo = context.Load(StorageKind.LocalMemory, cache[0]);
-            Operand baseHi = context.Load(StorageKind.LocalMemory, cache[1]);
-            Operand span = context.Load(StorageKind.LocalMemory, cache[2]);
-
-            // Shared register-cached pool range check across all raw helpers in this invocation: no pool-table loads on a hit.
-            // Keep dmsh_raw_find pure (no LocalMemory references) so Metal/LLVM promotes the cached words to pure SSA registers.
-            // The host supplies a 32-bit span only when the range stays within one 4 GiB window; a zero span (initial state or a
-            // 4 GiB-straddling entry) always takes dmsh_raw_find, which checks the exact 64-bit end and returns 0 on a miss.
-            Operand offset = context.ISubtract(addrLow, baseLo);
-            Operand cacheHit = context.BitwiseAnd(
-                context.ICompareEqual(addrHigh, baseHi),
-                context.ICompareLessUnsigned(offset, span));
-
-            Operand lblChosen = Label();
-            Operand lblSkip = Label();
+            Operand hostLow = Local();
+            Operand hostHigh = Local();
             Operand selected = writes ? Local() : null;
+            Operand lblSkip = writes ? Label() : null;
+            Operand lblEmitOp = fastInvBase ? Label() : null;
+
+            if (fastInvBase)
+            {
+                int ibOff = baseArgs + (hoistedHdr ? UnifiedHdrWordCount : 0);
+                Operand pLoLo = Argument(ibOff + 0);
+                Operand pLoHi = Argument(ibOff + 1);
+                Operand pHiLo = Argument(ibOff + 2);
+                Operand pHiHi = Argument(ibOff + 3);
+                Operand pDeltaLo = Argument(ibOff + 4);
+                Operand pDeltaHi = Argument(ibOff + 5);
+                Operand pMapIdx = Argument(ibOff + 6);
+
+                Operand geLo = EmitCmpGe64(context, wordLow, addrHigh, pLoLo, pLoHi);
+                Operand inUpper = EmitAddrInUpperBound(context, wordLow, addrHigh, pHiLo, pHiHi, accessBytes);
+                Operand fastOk = context.BitwiseAnd(geLo, inUpper);
+
+                Operand lblFastMiss = Label();
+                context.BranchIfFalse(lblFastMiss, fastOk);
+                var (fHostLo, fHostHi) = EmitAdd64(context, wordLow, addrHigh, pDeltaLo, pDeltaHi);
+                context.Copy(hostLow, fHostLo);
+                context.Copy(hostHigh, fHostHi);
+                if (writes)
+                {
+                    context.Copy(selected, pMapIdx);
+                }
+                context.Branch(lblEmitOp);
+                context.MarkLabel(lblFastMiss);
+            }
+
+            UnifiedHdr hdr = hoistedHdr ? UnifiedHdrFromArgs(baseArgs) : LoadUnifiedHdr(context, mapBinding);
+            var r = EmitUnifiedLookup(gtsContext, context, mapBinding, hdr, wordLow, addrHigh, accessBytes);
             if (writes)
             {
-                context.Copy(selected, context.Load(StorageKind.LocalMemory, cache[5]));
+                context.BranchIfFalse(lblSkip, r.Ok);
+                context.Copy(hostLow, r.HostLo);
+                context.Copy(hostHigh, r.HostHi);
+                context.Copy(selected, r.MapIdx);
             }
-            context.BranchIfTrue(lblChosen, cacheHit);
-
-            // Miss: one pure function per shader (dmsh_raw_find, noinline outside mesh stages) searches the pool table, checks the
-            // exact 64-bit end, and returns the entry index (>= 1) or 0 on a miss (leaving the cached registers undisturbed).
-            Operand foundIdx = context.Call(GetRawFindFunction(gtsContext, mapBinding), true, addrLow, addrHigh);
-            context.BranchIfFalse(lblSkip, context.ICompareNotEqual(foundIdx, Const(0)));
-            Operand found = context.IMultiply(foundIdx, Const(GmemMapEntryWords));
-            context.Store(StorageKind.LocalMemory, cache[0], MapWord(found, 0));
-            context.Store(StorageKind.LocalMemory, cache[1], MapWord(found, 1));
-            context.Store(StorageKind.LocalMemory, cache[2], MapWord(found, 7));
-            context.Store(StorageKind.LocalMemory, cache[3], MapWord(found, 4));
-            context.Store(StorageKind.LocalMemory, cache[4], MapWord(found, 5));
-            if (gtsContext.HasGlobalWrite)
+            else
             {
-                context.Store(StorageKind.LocalMemory, cache[5], foundIdx);
-            }
-            if (writes)
-            {
-                context.Copy(selected, foundIdx);
+                context.Copy(hostLow, context.ConditionalSelect(r.Ok, r.HostLo, r.ZbLo));
+                context.Copy(hostHigh, context.ConditionalSelect(r.Ok, r.HostHi, r.ZbHi));
             }
 
-            context.MarkLabel(lblChosen);
+            if (lblEmitOp != null)
+            {
+                context.MarkLabel(lblEmitOp);
+            }
 
             if (writes)
             {
@@ -1120,21 +1405,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 context.MarkLabel(lblLogged);
             }
 
-            // A small integer is read or written in its 32-bit word
-            Operand wordLow = isSmall ? context.BitwiseAnd(addrLow, Const(~3)) : addrLow;
-            Operand hostLow = context.IAdd(wordLow, context.Load(StorageKind.LocalMemory, cache[3]));
-            Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(hostLow, wordLow), Const(1), Const(0));
-            Operand hostHigh = context.IAdd(context.IAdd(addrHigh, context.Load(StorageKind.LocalMemory, cache[4])), carry);
-
             Operand resultValue = null;
 
             if (operation.Inst == Instruction.Load && vectorCount > 1)
             {
                 // All the words of a 64- or 128-bit load in one vector load (ReplaceGlobalMemoryWithStorage, GenerateRawVectorLoad): word 0 returned, the others left in gmem_vec.
-                // The first word's entry holds them all: such a load is aligned to its size on the GPU, and every entry starts and ends on a pool's 4 KiB boundary
-                // (nvn_mtl.m gmem_map). Ocarina of Time's foliage mesh shaders read 464 of their 506 raw words as 116 such loads, which Metal's compiler kept as four word
-                // loads each, every one through a pointer of its own: one vector load each (first as an overlay of those shaders) took the frame's GPU time from 17.0 to
-                // 13.9 ms on an M4 Pro (docs/reference/shaders.md, 128-bit raw global loads read one word at a time)
+                // On a miss hostLow/hostHigh points at the shared 16 KiB zero bank, so the vector load writes 0 to all words branchlessly.
                 resultValue = context.Add(Instruction.Load, StorageKind.GlobalMemoryVector, Local(), hostLow, hostHigh, Const(vectorCount), Const(resourceManager.GetRawVectorMemory()));
             }
             else if (operation.Inst == Instruction.Load)
@@ -1143,15 +1419,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (isSmall)
                 {
-                    Operand bitOffset = HelperFunctionManager.GetBitOffset(context, addrLow);
-
-                    resultValue = operation.StorageKind switch
-                    {
-                        StorageKind.GlobalMemoryS8 => context.BitfieldExtractS32(context.ShiftRightS32(resultValue, bitOffset), Const(0), Const(8)),
-                        StorageKind.GlobalMemoryS16 => context.BitfieldExtractS32(context.ShiftRightS32(resultValue, bitOffset), Const(0), Const(16)),
-                        StorageKind.GlobalMemoryU8 => context.BitwiseAnd(context.ShiftRightU32(resultValue, bitOffset), Const(byte.MaxValue)),
-                        _ => context.BitwiseAnd(context.ShiftRightU32(resultValue, bitOffset), Const(ushort.MaxValue)),
-                    };
+                    resultValue = EmitSmallIntExtract(context, operation.StorageKind, resultValue, addrLow);
                 }
             }
             else if (operation.Inst == Instruction.Store)
@@ -1171,6 +1439,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     Operand casResult = context.AtomicCompareAndSwap(StorageKind.GlobalMemory, hostLow, hostHigh, oldValue, newValue);
 
                     context.BranchIfTrue(lblLoopHead, context.ICompareNotEqual(casResult, oldValue));
+                }
+                else if (vectorCount > 1)
+                {
+                    // All words of a 64- or 128-bit store in one pool-table lookup and write-log check: such a store is aligned to its size on the GPU,
+                    // and every pool entry starts and ends on a 4 KiB boundary (nvn_mtl.m gmem_map), so all words stay in the same entry and hostLow + 4*k cannot wrap 32 bits.
+                    for (int k = 0; k < vectorCount; k++)
+                    {
+                        Operand wLo = k == 0 ? hostLow : context.IAdd(hostLow, Const(k * 4));
+                        context.Store(StorageKind.GlobalMemory, wLo, hostHigh, Argument(2 + k));
+                    }
                 }
                 else
                 {
@@ -1195,42 +1473,38 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 context.Return();
             }
 
-            context.MarkLabel(lblSkip);
-
             bool returnsValue = operation.Dest != null;
 
-            if (returnsValue)
+            if (writes)
             {
-                // A miss reads 0 in every word of a vector load, as the word loads it replaces did: gmem_vec has no initial value, and the caller reads its words after the call
-                for (int k = 0; k < vectorCount - 1; k++)
+                context.MarkLabel(lblSkip);
+                if (returnsValue)
                 {
-                    context.Store(StorageKind.LocalMemory, resourceManager.GetRawVectorMemory(), Const(k), Const(0));
+                    context.Return(Const(0));
                 }
-
-                context.Return(Const(0));
-            }
-            else
-            {
-                context.Return();
+                else
+                {
+                    context.Return();
+                }
             }
 
+            string rawSuffix = (vectorCount > 1 ? $"RawV{vectorCount}" : "Raw") + (fastInvBase ? "F" : string.Empty) + (hoistedHdr ? "H" : string.Empty);
             Function function = new(
                 ControlFlowGraph.Create(context.GetOperations()).Blocks,
-                GetFunctionName(operation, isMultiTarget: true, []) + (vectorCount > 1 ? $"RawV{vectorCount}" : "Raw"),
+                GetFunctionName(operation, isMultiTarget: true, []) + rawSuffix,
                 returnsValue,
                 inArgumentsCount,
                 0);
 
-            functionId = vectorCount > 1
-                ? gtsContext.AddRawVectorFunction(vectorCount, function)
+            functionId = hoistedHdr
+                ? gtsContext.AddRawHoistedFunction(operation.Inst, operation.StorageKind, vectorCount, fastInvBase, function)
                 : gtsContext.AddFunction(operation, isMultiTarget: true, [], function);
 
             return true;
         }
 
-        // nxnative: find the memory pool table entry holding an address and check its exact 64-bit end: int dmsh_raw_find(address low, address high).
-        // Returns the entry index (>= 1) on a hit, or 0 on a miss. Kept pure (no LocalMemory references) so Metal/LLVM keeps the caller's cached
-        // range/delta words in pure SSA registers rather than spilling them around noinline calls.
+        // nxnative: cold wide-VA (>1 TiB) fallback walking the 4-level (9+9+9+9) radix directory rooted at radixWordOff (UnifiedHdr.RadixOff):
+        // int dmsh_raw_find(address low, address high, radixWordOff). Covers all 48-bit virtual addresses (0..256 TiB) at 4 KiB page granularity; returns entry index (>= 1) or 0 on a miss.
         private static int GetRawFindFunction(GtsContext gtsContext, int mapBinding)
         {
             if (gtsContext.RawFindFunction >= 0)
@@ -1242,55 +1516,1473 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             Operand addrLow = Argument(0);
             Operand addrHigh = Argument(1);
+            Operand radixWordOff = Argument(2);
 
-            Operand MapWord(Operand entry, int word)
+            Operand MapWord(Operand wordIndex)
             {
-                return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
+                return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), wordIndex);
             }
 
-            // The hint of the address's 2 MiB chunk names an entry holding the whole chunk (dmsh_abi.h DMSH_GMEM_HINT_SHIFT). An address too high for the tag searches
-            Operand chunk = context.BitwiseOr(context.ShiftLeft(addrHigh, Const(32 - GmemHintShift)), context.ShiftRightU32(addrLow, Const(GmemHintShift)));
-            Operand indexMask = Const((1 << GmemMapLog2) - 1);
-            Operand hint = MapWord(context.IMultiply(context.BitwiseAnd(chunk, indexMask), Const(GmemMapEntryWords)), 6);
-            Operand hintIndex = context.BitwiseAnd(hint, indexMask);
-            Operand hintFits = context.BitwiseAnd(
-                context.BitwiseAnd(context.ICompareNotEqual(hintIndex, Const(0)), context.ICompareEqual(context.ShiftRightU32(hint, Const(GmemMapLog2)), chunk)),
-                context.ICompareLessUnsigned(addrHigh, Const(1 << (GmemHintShift - GmemMapLog2))));
-            Operand selected = Local();
-            Operand lblSearch = Label();
-            Operand lblCheck = Label();
-            context.Copy(selected, hintIndex);
-            context.BranchIfTrue(lblCheck, hintFits);
+            Operand lblMiss = Label();
+            Operand lblDone = Label();
+            context.BranchIfFalse(lblMiss, context.ICompareLessUnsigned(addrHigh, Const(65536)));
 
-            context.MarkLabel(lblSearch);
-            // The last entry whose start is at or below the address (entry 0 starts at 0, so there always is one)
-            Operand index = Const(0);
+            Operand v = Local();
+            context.Copy(v, MapWord(context.IAdd(radixWordOff, context.ShiftRightU32(addrHigh, Const(7)))));
+            // Bit 31 set (signed < 0) = leaf entry index; 0 = unmapped; positive = child table word offset
+            context.BranchIfFalse(lblDone, context.ICompareGreater(v, Const(0)));
 
-            for (int step = 1 << (GmemMapLog2 - 1); step != 0; step >>= 1)
-            {
-                Operand candidate = context.IAdd(index, Const(step));
-                Operand entry = context.IMultiply(candidate, Const(GmemMapEntryWords));
-                Operand startHigh = MapWord(entry, 1);
-                Operand atOrAbove = context.BitwiseOr(
-                    context.ICompareLessUnsigned(startHigh, addrHigh),
-                    context.BitwiseAnd(context.ICompareEqual(startHigh, addrHigh), context.ICompareLessOrEqualUnsigned(MapWord(entry, 0), addrLow)));
-                index = context.ConditionalSelect(atOrAbove, candidate, index);
-            }
+            Operand l1Idx = context.BitwiseAnd(
+                context.BitwiseOr(context.ShiftLeft(addrHigh, Const(2)), context.ShiftRightU32(addrLow, Const(30))),
+                Const(511));
+            context.Copy(v, MapWord(context.IAdd(v, l1Idx)));
+            context.BranchIfFalse(lblDone, context.ICompareGreater(v, Const(0)));
 
-            context.Copy(selected, index);
-            context.MarkLabel(lblCheck);
+            Operand l2Idx = context.BitwiseAnd(context.ShiftRightU32(addrLow, Const(21)), Const(511));
+            context.Copy(v, MapWord(context.IAdd(v, l2Idx)));
+            context.BranchIfFalse(lblDone, context.ICompareGreater(v, Const(0)));
 
-            Operand found = context.IMultiply(selected, Const(GmemMapEntryWords));
-            Operand endHigh = MapWord(found, 3);
-            Operand endLow = MapWord(found, 2);
-            Operand belowEnd = context.BitwiseOr(
-                context.ICompareLessUnsigned(addrHigh, endHigh),
-                context.BitwiseAnd(context.ICompareEqual(addrHigh, endHigh), context.ICompareLessUnsigned(addrLow, endLow)));
-            context.Return(context.ConditionalSelect(belowEnd, selected, Const(0)));
+            Operand l3Idx = context.BitwiseAnd(context.ShiftRightU32(addrLow, Const(12)), Const(511));
+            context.Copy(v, MapWord(context.IAdd(v, l3Idx)));
 
-            Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_raw_find", true, 2, 0);
+            context.MarkLabel(lblDone);
+            Operand sel = context.BitwiseAnd(v, Const((1 << GmemMapLog2) - 1));
+            context.BranchIfFalse(lblMiss, context.ICompareNotEqual(sel, Const(0)));
+
+            Operand found = context.IMultiply(sel, Const(GmemMapEntryWords));
+            Operand entryStartLow = MapWord(found);
+            Operand entryStartHigh = MapWord(context.IAdd(found, Const(1)));
+            Operand endLow = MapWord(context.IAdd(found, Const(2)));
+            Operand endHigh = MapWord(context.IAdd(found, Const(3)));
+            Operand atOrAboveStart = EmitCmpGe64(context, addrLow, addrHigh, entryStartLow, entryStartHigh);
+            Operand belowEnd = EmitCmpLt64(context, addrLow, addrHigh, endLow, endHigh);
+            context.Return(context.ConditionalSelect(context.BitwiseAnd(atOrAboveStart, belowEnd), sel, Const(0)));
+
+            context.MarkLabel(lblMiss);
+            context.Return(Const(0));
+
+            Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, "dmsh_raw_find", true, 3, 0);
 
             return gtsContext.RawFindFunction = gtsContext.AddRawFindFunction(function);
+        }
+
+        // nxnative: same-base raw global load coalescing.
+        // Many Ampere/NVN2 shaders read a whole struct through one 64-bit loaded pointer (base + k_i or base + (dynOff + k_i)).
+        // Because every gmem_map entry starts and ends on a 4 KiB boundary (nvn_mtl.m), any <= 4 KiB window [start, start + maxNeed)
+        // crosses at most one entry boundary. One inline dmsh_raw_base(startLo, startHi, maxNeed) at the dominating anchor resolves
+        // entry 0 (h0, r0) from the register cache (0 memory loads on hit) and, only on the cold r0 < maxNeed straddle path, resolves
+        // entry 1 (h1, split, r1) at the 4 KiB boundary. Every member load then runs a zero-call inline LoadRawOff helper (no gmem_map
+        // buffer, no noinline call) that stays bit-exact across adjacent pools, overlapping pools, gaps, and 4 GiB-straddling pools.
+        private const int RawCoalesceMaxWindow = 4096;
+
+        private static bool SameOperand(Operand a, Operand b)
+        {
+            if (ReferenceEquals(a, b))
+            {
+                return true;
+            }
+            return a != null && b != null && a.Type == OperandType.Constant && b.Type == OperandType.Constant && a.Value == b.Value;
+        }
+
+        private static int OperandHash(Operand a)
+        {
+            if (a == null)
+            {
+                return 0;
+            }
+            return a.Type == OperandType.Constant ? HashCode.Combine(1, a.Value) : a.GetHashCode();
+        }
+
+        private readonly struct RawBaseKey : IEquatable<RawBaseKey>
+        {
+            public readonly Operand BaseLo;
+            public readonly Operand BaseHi;
+            public readonly Operand DynOff;
+            public readonly int DynMask;
+            public readonly bool IsBindlessHandle;
+
+            public RawBaseKey(Operand baseLo, Operand baseHi, Operand dynOff, int dynMask = -1, bool isBindlessHandle = false)
+            {
+                BaseLo = baseLo;
+                BaseHi = baseHi;
+                DynOff = dynOff;
+                DynMask = dynMask;
+                IsBindlessHandle = isBindlessHandle;
+            }
+
+            public bool Equals(RawBaseKey other) =>
+                IsBindlessHandle == other.IsBindlessHandle &&
+                DynMask == other.DynMask &&
+                SameOperand(BaseLo, other.BaseLo) &&
+                SameOperand(BaseHi, other.BaseHi) &&
+                SameOperand(DynOff, other.DynOff);
+            public override bool Equals(object obj) => obj is RawBaseKey other && Equals(other);
+            public override int GetHashCode() => HashCode.Combine(IsBindlessHandle, DynMask, OperandHash(BaseLo), OperandHash(BaseHi), OperandHash(DynOff));
+        }
+
+        // nxnative: Ampere bindless constant-buffer loads (InstEmitAmpere.ABindlessConstant) emit fresh SSA
+        // (handleLo << 4, ((handleHi << 4) | (handleLo >> 28)) & 0x1ffff) per instruction; canonicalize the key to
+        // the unshifted (handleLo, handleHi) so repeated loads sharing a handle coalesce onto one dmsh_raw_base.
+        // Requiring the 0x1ffff mask ensures we never alias a 49-bit bindless handle with an unmasked 64-bit shift.
+        private static bool TryMatchBindlessHandleBase(Operand baseLo, Operand baseHi, out Operand handleLo, out Operand handleHi)
+        {
+            handleLo = null;
+            handleHi = null;
+
+            baseLo = PeelCopy(baseLo);
+            baseHi = PeelCopy(baseHi);
+
+            if (baseLo is not { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.ShiftLeft } shlLo } ||
+                shlLo.GetSource(1) is not { Type: OperandType.Constant, Value: 4 })
+            {
+                return false;
+            }
+
+            Operand hLo = PeelCopy(shlLo.GetSource(0));
+
+            if (baseHi is not { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.BitwiseAnd } andHi })
+            {
+                return false;
+            }
+
+            Operand hiInner;
+            if (andHi.GetSource(1) is { Type: OperandType.Constant, Value: 0x1ffff })
+            {
+                hiInner = PeelCopy(andHi.GetSource(0));
+            }
+            else if (andHi.GetSource(0) is { Type: OperandType.Constant, Value: 0x1ffff })
+            {
+                hiInner = PeelCopy(andHi.GetSource(1));
+            }
+            else
+            {
+                return false;
+            }
+
+            static bool IsHandleLoShiftRight28(Operand op, Operand expectedHandleLo)
+            {
+                op = PeelCopy(op);
+                if (op is not { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.ShiftRightU32 } shr } ||
+                    shr.GetSource(1) is not { Type: OperandType.Constant, Value: 28 })
+                {
+                    return false;
+                }
+
+                Operand src = PeelCopy(shr.GetSource(0));
+                return SameOperand(src, expectedHandleLo) ||
+                    (src.Type == OperandType.ConstantBuffer && expectedHandleLo.Type == OperandType.ConstantBuffer && src.Value == expectedHandleLo.Value);
+            }
+
+            if (IsHandleLoShiftRight28(hiInner, hLo))
+            {
+                handleLo = hLo;
+                handleHi = Const(0);
+                return true;
+            }
+
+            if (hiInner is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.BitwiseOr } orHi })
+            {
+                Operand a = PeelCopy(orHi.GetSource(0));
+                Operand b = PeelCopy(orHi.GetSource(1));
+                Operand other = null;
+
+                if (IsHandleLoShiftRight28(a, hLo))
+                {
+                    other = b;
+                }
+                else if (IsHandleLoShiftRight28(b, hLo))
+                {
+                    other = a;
+                }
+
+                if (other is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.ShiftLeft } shlHi } &&
+                    shlHi.GetSource(1) is { Type: OperandType.Constant, Value: 4 })
+                {
+                    handleLo = hLo;
+                    handleHi = PeelCopy(shlHi.GetSource(0));
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static RawBaseKey MakeRawBaseKey(Operand baseLo, Operand baseHi, Operand dynOff, int dynMask, bool ampere)
+        {
+            if (ampere && TryMatchBindlessHandleBase(baseLo, baseHi, out Operand hLo, out Operand hHi))
+            {
+                return new RawBaseKey(hLo, hHi, dynOff, dynMask, isBindlessHandle: true);
+            }
+            return new RawBaseKey(baseLo, baseHi, dynOff, dynMask, isBindlessHandle: false);
+        }
+
+        private readonly struct RawLoadCandidate
+        {
+            public readonly Operation Op;
+            public readonly BasicBlock Block;
+            public readonly int BlockIndex;
+            public readonly int Order;
+            public readonly int AccessBytes;
+            public readonly int Pattern;   // 0 = exact (lo,hi), 1 = base+k, 2 = base+((dyn&mask)+k), 3 = base+dyn (zero-off P2)
+            public readonly Operand BaseLo;
+            public readonly Operand BaseHi;
+            public readonly Operand DynOff;
+            public readonly int DynMask;
+            public readonly int Offset;
+
+            public RawLoadCandidate(
+                Operation op,
+                BasicBlock block,
+                int blockIndex,
+                int order,
+                int accessBytes,
+                int pattern,
+                Operand baseLo,
+                Operand baseHi,
+                Operand dynOff,
+                int dynMask,
+                int offset)
+            {
+                Op = op;
+                Block = block;
+                BlockIndex = blockIndex;
+                Order = order;
+                AccessBytes = accessBytes;
+                Pattern = pattern;
+                BaseLo = baseLo;
+                BaseHi = baseHi;
+                DynOff = dynOff;
+                DynMask = dynMask;
+                Offset = offset;
+            }
+        }
+
+        private static Operand PeelCopy(Operand op)
+        {
+            for (int d = 0; d < 8 && op is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Copy } cp }; d++)
+            {
+                op = cp.GetSource(0);
+            }
+            return op;
+        }
+
+        private static Operand PeelZeroAdd(Operand op)
+        {
+            for (int d = 0; d < 8; d++)
+            {
+                op = PeelCopy(op);
+                if (op is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add } add })
+                {
+                    if (add.GetSource(0) is { Type: OperandType.Constant, Value: 0 }) { op = add.GetSource(1); continue; }
+                    if (add.GetSource(1) is { Type: OperandType.Constant, Value: 0 }) { op = add.GetSource(0); continue; }
+                }
+                break;
+            }
+            return op;
+        }
+
+        private static Operand PeelZeroCarry(Operand hi, Operand sumLo)
+        {
+            hi = PeelZeroAdd(hi);
+            if (hi is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add } add })
+            {
+                if (IsZeroCarryTerm(add.GetSource(1), sumLo))
+                {
+                    return PeelZeroAdd(add.GetSource(0));
+                }
+                if (IsZeroCarryTerm(add.GetSource(0), sumLo))
+                {
+                    return PeelZeroAdd(add.GetSource(1));
+                }
+            }
+            return hi;
+        }
+
+        private static bool IsUnsignedLtCarry(Operand cond, Operand sumLo, Operand termA, Operand termB)
+        {
+            cond = PeelCopy(cond);
+            if (cond is not { Type: OperandType.LocalVariable, AsgOp: Operation op })
+            {
+                return false;
+            }
+
+            if (op.Inst == Instruction.CompareLessU32)
+            {
+                Operand lhs = PeelCopy(op.GetSource(0));
+                Operand rhs = PeelCopy(op.GetSource(1));
+                if (lhs != sumLo)
+                {
+                    return false;
+                }
+                if (rhs == termA || rhs == termB)
+                {
+                    return true;
+                }
+                if (rhs.Type == OperandType.Constant &&
+                    ((termA.Type == OperandType.Constant && rhs.Value == termA.Value) ||
+                     (termB.Type == OperandType.Constant && rhs.Value == termB.Value)))
+                {
+                    return true;
+                }
+                return false;
+            }
+
+            // Ampere IADD3 carry: ((lo < a) + (lo < lo)) != 0
+            if (op.Inst == Instruction.CompareNotEqual &&
+                (op.GetSource(1) is { Type: OperandType.Constant, Value: 0 } || op.GetSource(0) is { Type: OperandType.Constant, Value: 0 }))
+            {
+                Operand sumOp = op.GetSource(1) is { Type: OperandType.Constant, Value: 0 } ? op.GetSource(0) : op.GetSource(1);
+                sumOp = PeelCopy(sumOp);
+                if (sumOp is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add or Instruction.BitwiseOr } comb })
+                {
+                    Operand a = comb.GetSource(0);
+                    Operand b = comb.GetSource(1);
+                    return (IsCarryTerm(a, sumLo, termA, termB) && IsZeroCarryTerm(b, sumLo)) ||
+                           (IsCarryTerm(b, sumLo, termA, termB) && IsZeroCarryTerm(a, sumLo));
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsZeroCarryTerm(Operand op, Operand sumLo)
+        {
+            op = PeelCopy(op);
+            if (op is { Type: OperandType.Constant, Value: 0 })
+            {
+                return true;
+            }
+            if (op is { Type: OperandType.LocalVariable, AsgOp: Operation o })
+            {
+                if (o.Inst == Instruction.ConditionalSelect &&
+                    o.GetSource(1) is { Type: OperandType.Constant, Value: 1 } &&
+                    o.GetSource(2) is { Type: OperandType.Constant, Value: 0 })
+                {
+                    op = PeelCopy(o.GetSource(0));
+                    if (op is { Type: OperandType.LocalVariable, AsgOp: Operation cmp } &&
+                        cmp.Inst == Instruction.CompareLessU32 &&
+                        (PeelCopy(cmp.GetSource(0)) == PeelCopy(cmp.GetSource(1)) ||
+                         PeelCopy(cmp.GetSource(1)) is { Type: OperandType.Constant, Value: 0 }))
+                    {
+                        return true;
+                    }
+                }
+                else if (o.Inst == Instruction.CompareLessU32 &&
+                         (PeelCopy(o.GetSource(0)) == PeelCopy(o.GetSource(1)) ||
+                          PeelCopy(o.GetSource(1)) is { Type: OperandType.Constant, Value: 0 }))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool IsCarryTerm(Operand carryOp, Operand sumLo, Operand termA, Operand termB)
+        {
+            carryOp = PeelCopy(carryOp);
+            if (carryOp is not { Type: OperandType.LocalVariable, AsgOp: Operation op })
+            {
+                return false;
+            }
+            if (op.Inst == Instruction.ConditionalSelect &&
+                op.GetSource(1) is { Type: OperandType.Constant, Value: 1 } &&
+                op.GetSource(2) is { Type: OperandType.Constant, Value: 0 })
+            {
+                return IsUnsignedLtCarry(op.GetSource(0), sumLo, termA, termB);
+            }
+            if (op.Inst == Instruction.BitwiseAnd &&
+                (op.GetSource(1) is { Type: OperandType.Constant, Value: 1 } || op.GetSource(0) is { Type: OperandType.Constant, Value: 1 }))
+            {
+                Operand inner = op.GetSource(1) is { Type: OperandType.Constant, Value: 1 } ? op.GetSource(0) : op.GetSource(1);
+                return IsUnsignedLtCarry(inner, sumLo, termA, termB);
+            }
+            return IsUnsignedLtCarry(carryOp, sumLo, termA, termB);
+        }
+
+        private static bool TryMatchHiCarry(Operand hi, Operand sumLo, Operand termA, Operand termB, out Operand baseHi)
+        {
+            hi = PeelZeroAdd(hi);
+            if (IsCarryTerm(hi, sumLo, termA, termB))
+            {
+                baseHi = Const(0);
+                return true;
+            }
+            if (hi is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add } add })
+            {
+                Operand s0 = add.GetSource(0);
+                Operand s1 = add.GetSource(1);
+                if (IsCarryTerm(s1, sumLo, termA, termB))
+                {
+                    baseHi = PeelZeroAdd(s0);
+                    return true;
+                }
+                if (IsCarryTerm(s0, sumLo, termA, termB))
+                {
+                    baseHi = PeelZeroAdd(s1);
+                    return true;
+                }
+            }
+            baseHi = null;
+            return false;
+        }
+
+        private static uint KnownAlign(Operand op)
+        {
+            op = PeelZeroAdd(op);
+            if (op is not { Type: OperandType.LocalVariable, AsgOp: Operation asg })
+            {
+                return 0;
+            }
+            if (asg.Inst == Instruction.ShiftLeft && asg.GetSource(1) is { Type: OperandType.Constant } sh && sh.Value > 0 && sh.Value < 31)
+            {
+                return 1u << sh.Value;
+            }
+            if (asg.Inst is Instruction.Multiply or Instruction.BitwiseAnd)
+            {
+                Operand c = asg.GetSource(1).Type == OperandType.Constant ? asg.GetSource(1)
+                          : asg.GetSource(0).Type == OperandType.Constant ? asg.GetSource(0)
+                          : null;
+                if (c != null && c.Value != 0)
+                {
+                    uint v = (uint)c.Value;
+                    return v & (0u - v);
+                }
+            }
+            return 0;
+        }
+
+        private static bool DynOffCannotWrap(Operand dynOff, int minOff, int maxOff)
+        {
+            if (minOff < 0 || maxOff < minOff)
+            {
+                return false;
+            }
+            uint align = KnownAlign(dynOff);
+            // If low log2(align) bits of dynOff are zero and 0 <= minOff <= maxOff < align, then
+            // (dynOff + minOff) + (k - minOff) = dynOff | k can never carry out of bit log2(align)-1.
+            return align > 0 && (uint)maxOff < align;
+        }
+
+        private static bool IsAlignMask(int mask)
+        {
+            if (mask >= -1)
+            {
+                return false;
+            }
+            uint lowBits = (uint)(~mask);
+            return (lowBits & (lowBits + 1u)) == 0;
+        }
+
+        // Extract (dynBase & dynMask) + k from:
+        //   dyn + k
+        //   (dyn + k1) & alignMask         (exact mod 2^32 when (k1 & ~alignMask) == 0)
+        //   ((dyn + k1) & alignMask) + k2  (e.g. ALdcBindless word 1: ((Rb + off) & -4) + 4)
+        //   (dyn & alignMask) + k2
+        //   dyn & alignMask                (when requireConst == false)
+        // Canonicalizes dynMask to -1 when KnownAlign(dynBase) already guarantees the masked bits are zero.
+        private static bool TryExtractDynOffset(Operand op, bool requireConst, out Operand dynBase, out int dynMask, out int k)
+        {
+            Operand cur = PeelCopy(op);
+            int totalK = 0;
+            int mask = -1;
+
+            if (TryExtractAddConst(cur, out Operand outerInner, out int k2))
+            {
+                totalK = k2;
+                cur = outerInner;
+            }
+
+            if (cur is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.BitwiseAnd } andOp })
+            {
+                Operand s0 = andOp.GetSource(0);
+                Operand s1 = andOp.GetSource(1);
+                Operand c = s1.Type == OperandType.Constant ? s1
+                          : s0.Type == OperandType.Constant ? s0
+                          : null;
+                Operand x = c == s1 ? s0 : s1;
+                if (c != null && x.Type == OperandType.LocalVariable && IsAlignMask(c.Value))
+                {
+                    int alignMask = c.Value;
+                    int lowBits = ~alignMask;
+                    Operand inner = PeelCopy(x);
+                    if (TryExtractAddConst(inner, out Operand innerBase, out int k1) &&
+                        (k1 & lowBits) == 0 &&
+                        totalK + k1 <= RawCoalesceMaxWindow)
+                    {
+                        totalK += k1;
+                        mask = alignMask;
+                        cur = innerBase;
+                    }
+                    else
+                    {
+                        mask = alignMask;
+                        cur = inner;
+                    }
+                }
+            }
+
+            if (requireConst && totalK == 0)
+            {
+                dynBase = null;
+                dynMask = -1;
+                k = 0;
+                return false;
+            }
+
+            if (mask != -1)
+            {
+                uint needAlign = (uint)(~mask) + 1u;
+                if (KnownAlign(cur) >= needAlign)
+                {
+                    mask = -1;
+                }
+            }
+
+            dynBase = cur;
+            dynMask = mask;
+            k = totalK;
+            return true;
+        }
+
+        private static bool TryExtractAddConst(Operand op, out Operand baseOp, out int k)
+        {
+            op = PeelCopy(op);
+            if (op is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add } add })
+            {
+                Operand s0 = add.GetSource(0);
+                Operand s1 = add.GetSource(1);
+                if (s1.Type == OperandType.Constant && s0.Type == OperandType.LocalVariable && s1.Value >= 0 && s1.Value <= RawCoalesceMaxWindow)
+                {
+                    baseOp = PeelCopy(s0);
+                    k = s1.Value;
+                    return true;
+                }
+                if (s0.Type == OperandType.Constant && s1.Type == OperandType.LocalVariable && s0.Value >= 0 && s0.Value <= RawCoalesceMaxWindow)
+                {
+                    baseOp = PeelCopy(s1);
+                    k = s0.Value;
+                    return true;
+                }
+            }
+            baseOp = null;
+            k = 0;
+            return false;
+        }
+
+        private static bool IsPureRawLoad(GtsContext gtsContext, BasicBlock block, Operation operation)
+        {
+            Operand globalAddressHigh = operation.GetSource(1);
+
+            if (FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: true, globalAddressHigh).Found)
+            {
+                return false;
+            }
+
+            Queue<PhiNode> phis = new();
+            HashSet<PhiNode> visited = [];
+            Operand globalAddress = operation.GetSource(0);
+
+            if (globalAddress.AsgOp is Operation addOp && addOp.Inst == Instruction.Add)
+            {
+                Operand src1 = addOp.GetSource(0);
+                Operand src2 = addOp.GetSource(1);
+
+                if (src1.Type == OperandType.Constant && src2.Type == OperandType.LocalVariable)
+                {
+                    globalAddress = src2;
+                }
+                else if (src1.Type == OperandType.LocalVariable && src2.Type == OperandType.Constant)
+                {
+                    globalAddress = src1;
+                }
+            }
+
+            if (globalAddress.AsgOp is PhiNode phi && visited.Add(phi))
+            {
+                phis.Enqueue(phi);
+            }
+            else if (FindUniqueBaseAddressCb(gtsContext, block, operation.GetSource(0), needsOffset: false, globalAddressHigh).Found)
+            {
+                return false;
+            }
+
+            while (phis.TryDequeue(out phi))
+            {
+                for (int srcIndex = 0; srcIndex < phi.SourcesCount; srcIndex++)
+                {
+                    BasicBlock phiBlock = phi.GetBlock(srcIndex);
+                    Operand phiSource = phi.GetSource(srcIndex);
+
+                    if (FindUniqueBaseAddressCb(gtsContext, phiBlock, phiSource, needsOffset: false).Found)
+                    {
+                        return false;
+                    }
+                    else if (phiSource.AsgOp is PhiNode phi2 && visited.Add(phi2))
+                    {
+                        phis.Enqueue(phi2);
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private static bool Dominates(BasicBlock a, BasicBlock b, bool hasDom)
+        {
+            if (a == b)
+            {
+                return true;
+            }
+            if (!hasDom)
+            {
+                return false;
+            }
+            for (BasicBlock cur = b; cur != null; cur = cur.ImmediateDominator == cur ? null : cur.ImmediateDominator)
+            {
+                if (cur == a)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static BasicBlock LowestCommonDominator(BasicBlock a, BasicBlock b)
+        {
+            if (a == null || b == null)
+            {
+                return null;
+            }
+            if (a == b)
+            {
+                return a;
+            }
+            HashSet<BasicBlock> ancestors = [];
+            for (BasicBlock cur = a; cur != null; cur = cur.ImmediateDominator == cur ? null : cur.ImmediateDominator)
+            {
+                ancestors.Add(cur);
+            }
+            for (BasicBlock cur = b; cur != null; cur = cur.ImmediateDominator == cur ? null : cur.ImmediateDominator)
+            {
+                if (ancestors.Contains(cur))
+                {
+                    return cur;
+                }
+            }
+            return null;
+        }
+
+        private static bool OperandDominates(Operand op, BasicBlock target, Dictionary<Operand, BasicBlock> defBlock, bool hasDom)
+        {
+            if (op == null || op.Type != OperandType.LocalVariable)
+            {
+                return true;
+            }
+            return defBlock.TryGetValue(op, out BasicBlock db) && Dominates(db, target, hasDom);
+        }
+
+        private static void ExtractCandidateBase(
+            RawBaseKey key,
+            RawLoadCandidate anchor,
+            out Operand baseLo,
+            out Operand baseHi,
+            out Operand dynOff,
+            out int dynMask)
+        {
+            if (anchor.Pattern == 3)
+            {
+                if (key.DynOff == null)
+                {
+                    baseLo = PeelCopy(anchor.Op.GetSource(0));
+                    baseHi = PeelZeroCarry(anchor.Op.GetSource(1), baseLo);
+                    dynOff = null;
+                    dynMask = -1;
+                }
+                else
+                {
+                    TryExtractDynOffset(anchor.DynOff, requireConst: false, out Operand dB, out int mB, out _);
+                    if (SameOperand(dB, key.DynOff) && mB == key.DynMask)
+                    {
+                        baseLo = anchor.BaseLo;
+                        baseHi = anchor.BaseHi;
+                        dynOff = dB;
+                        dynMask = mB;
+                    }
+                    else
+                    {
+                        TryExtractDynOffset(anchor.BaseLo, requireConst: false, out Operand dA, out int mA, out _);
+                        baseLo = anchor.DynOff;
+                        baseHi = anchor.BaseHi;
+                        dynOff = dA;
+                        dynMask = mA;
+                    }
+                }
+            }
+            else
+            {
+                baseLo = anchor.BaseLo;
+                baseHi = anchor.BaseHi;
+                dynOff = anchor.DynOff;
+                dynMask = anchor.DynMask;
+            }
+        }
+
+        private static bool TryResolveHoistBase(
+            RawBaseKey key,
+            RawLoadCandidate seed,
+            BasicBlock lca,
+            Dictionary<Operand, BasicBlock> defBlock,
+            bool hasDom,
+            out Operand baseLo,
+            out Operand baseHi,
+            out Operand dynOff,
+            out int dynMask,
+            out bool reconstructBindless)
+        {
+            ExtractCandidateBase(key, seed, out Operand candLo, out Operand candHi, out dynOff, out dynMask);
+            if (!OperandDominates(dynOff, lca, defBlock, hasDom))
+            {
+                baseLo = null;
+                baseHi = null;
+                reconstructBindless = false;
+                return false;
+            }
+            if (OperandDominates(candLo, lca, defBlock, hasDom) &&
+                OperandDominates(candHi, lca, defBlock, hasDom))
+            {
+                baseLo = candLo;
+                baseHi = candHi;
+                reconstructBindless = false;
+                return true;
+            }
+            if (key.IsBindlessHandle &&
+                OperandDominates(key.BaseLo, lca, defBlock, hasDom) &&
+                OperandDominates(key.BaseHi, lca, defBlock, hasDom))
+            {
+                baseLo = key.BaseLo;
+                baseHi = key.BaseHi;
+                reconstructBindless = true;
+                return true;
+            }
+            baseLo = null;
+            baseHi = null;
+            reconstructBindless = false;
+            return false;
+        }
+
+        private static int RawAccessBytes(StorageKind kind, int vectorCount)
+        {
+            if (vectorCount > 1)
+            {
+                return vectorCount * 4;
+            }
+            return kind switch
+            {
+                StorageKind.GlobalMemoryS8 or StorageKind.GlobalMemoryU8 => 1,
+                StorageKind.GlobalMemoryS16 or StorageKind.GlobalMemoryU16 => 2,
+                _ => 4,
+            };
+        }
+
+        private static void BuildRawCoalesceGroups(GtsContext gtsContext, BasicBlock[] blocks)
+        {
+            if (blocks.Length == 0)
+            {
+                return;
+            }
+
+            bool hasDom = blocks[0].ImmediateDominator != null;
+            List<RawLoadCandidate> candidates = [];
+            HashSet<RawBaseKey> explicitP1 = [];
+            HashSet<RawBaseKey> explicitP2 = [];
+
+            for (int bi = 0; bi < blocks.Length; bi++)
+            {
+                BasicBlock block = blocks[bi];
+                HashSet<int> vecHeads = [];
+                int order = 0;
+
+                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next, order++)
+                {
+                    if (node.Value is not Operation op || op.Inst != Instruction.Load || !IsGlobalMemory(op.StorageKind))
+                    {
+                        continue;
+                    }
+
+                    // Skip follower words of a raw vector load whose word 0 is in this block (consumed by ReplaceRawVectorFollowers).
+                    if (op.StorageKind == StorageKind.GlobalMemory && op.GlobalVectorCount > 1)
+                    {
+                        if (op.GlobalVectorWord == 0)
+                        {
+                            vecHeads.Add(op.GlobalVectorGroup);
+                        }
+                        else if (vecHeads.Contains(op.GlobalVectorGroup))
+                        {
+                            continue;
+                        }
+                    }
+
+                    if (!IsPureRawLoad(gtsContext, block, op))
+                    {
+                        continue;
+                    }
+
+                    int vecCount = (op.StorageKind == StorageKind.GlobalMemory && op.GlobalVectorCount > 1 && op.GlobalVectorWord == 0)
+                        ? op.GlobalVectorCount
+                        : 1;
+                    int accessBytes = RawAccessBytes(op.StorageKind, vecCount);
+
+                    Operand lo = PeelCopy(op.GetSource(0));
+                    Operand hi = PeelZeroCarry(op.GetSource(1), lo);
+
+                    // Pattern 1: lo = baseLo + k, hi = baseHi + carry(lo < baseLo)
+                    if (TryExtractAddConst(lo, out Operand p1BaseLo, out int p1K) &&
+                        TryMatchHiCarry(hi, lo, p1BaseLo, Const(p1K), out Operand p1BaseHi))
+                    {
+                        explicitP1.Add(MakeRawBaseKey(p1BaseLo, p1BaseHi, null, -1, gtsContext.Ampere));
+                        candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 1, p1BaseLo, p1BaseHi, null, -1, p1K));
+                        continue;
+                    }
+
+                    // Pattern 2: lo = baseLo + ((dynOff & dynMask) + k), hi = baseHi + carry(lo < baseLo)
+                    if (lo is { Type: OperandType.LocalVariable, AsgOp: Operation { Inst: Instruction.Add } loAdd })
+                    {
+                        Operand a = PeelCopy(loAdd.GetSource(0));
+                        Operand b = PeelCopy(loAdd.GetSource(1));
+                        if (TryMatchHiCarry(hi, lo, a, b, out Operand p2BaseHi))
+                        {
+                            if (TryExtractDynOffset(b, requireConst: true, out Operand dynB, out int maskB, out int kB))
+                            {
+                                explicitP2.Add(MakeRawBaseKey(a, p2BaseHi, dynB, maskB, gtsContext.Ampere));
+                                candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 2, a, p2BaseHi, dynB, maskB, kB));
+                                continue;
+                            }
+                            if (TryExtractDynOffset(a, requireConst: true, out Operand dynA, out int maskA, out int kA))
+                            {
+                                explicitP2.Add(MakeRawBaseKey(b, p2BaseHi, dynA, maskA, gtsContext.Ampere));
+                                candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 2, b, p2BaseHi, dynA, maskA, kA));
+                                continue;
+                            }
+                            // Pattern 3: lo = a + b with carry (candidate zero-offset match for Pattern 2 (a, hi, b) or (b, hi, a), else Pattern 0)
+                            candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 3, a, p2BaseHi, b, -1, 0));
+                            continue;
+                        }
+                    }
+
+                    // Pattern 0: exact (lo, hi) + 0
+                    candidates.Add(new RawLoadCandidate(op, block, bi, order, accessBytes, 0, lo, hi, null, -1, 0));
+                }
+            }
+
+            Dictionary<Operand, BasicBlock> defBlock = null;
+            if (hasDom)
+            {
+                defBlock = [];
+                foreach (BasicBlock block in blocks)
+                {
+                    for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                    {
+                        if (node.Value is Operation defOp && defOp.Dest != null)
+                        {
+                            defBlock[defOp.Dest] = block;
+                        }
+                        else if (node.Value is PhiNode phi && phi.Dest != null)
+                        {
+                            defBlock[phi.Dest] = block;
+                        }
+                    }
+                }
+            }
+
+            if (candidates.Count < 2)
+            {
+                OptimizeLoopRawHoisting(gtsContext, blocks, defBlock, hasDom);
+                return;
+            }
+
+            Dictionary<RawBaseKey, List<RawLoadCandidate>> byKey = [];
+
+            foreach (RawLoadCandidate c in candidates)
+            {
+                RawBaseKey key;
+                if (c.Pattern == 1 || c.Pattern == 2)
+                {
+                    key = MakeRawBaseKey(c.BaseLo, c.BaseHi, c.DynOff, c.DynMask, gtsContext.Ampere);
+                }
+                else if (c.Pattern == 3)
+                {
+                    TryExtractDynOffset(c.DynOff, requireConst: false, out Operand dB, out int mB, out _);
+                    TryExtractDynOffset(c.BaseLo, requireConst: false, out Operand dA, out int mA, out _);
+                    RawBaseKey kAB = MakeRawBaseKey(c.BaseLo, c.BaseHi, dB, mB, gtsContext.Ampere);
+                    RawBaseKey kBA = MakeRawBaseKey(c.DynOff, c.BaseHi, dA, mA, gtsContext.Ampere);
+                    if (explicitP2.Contains(kAB))
+                    {
+                        key = kAB;
+                    }
+                    else if (explicitP2.Contains(kBA))
+                    {
+                        key = kBA;
+                    }
+                    else
+                    {
+                        Operand p0Lo = PeelCopy(c.Op.GetSource(0));
+                        key = MakeRawBaseKey(p0Lo, PeelZeroCarry(c.Op.GetSource(1), p0Lo), null, -1, gtsContext.Ampere);
+                    }
+                }
+                else
+                {
+                    key = MakeRawBaseKey(c.BaseLo, c.BaseHi, null, -1, gtsContext.Ampere);
+                }
+
+                if (!byKey.TryGetValue(key, out List<RawLoadCandidate> list))
+                {
+                    list = [];
+                    byKey[key] = list;
+                }
+                list.Add(c);
+            }
+
+            foreach ((RawBaseKey key, List<RawLoadCandidate> list) in byKey)
+            {
+                // For bindless-CB handle groups, dmsh_raw_base + 2 LoadRawOff helpers costs more instructions/registers
+                // than 2 plain scalar lookups (e.g. standalone dynamic LDC.64 pairs); require >= 3 members to coalesce.
+                int minGroupSize = key.IsBindlessHandle ? 3 : 2;
+                if (list.Count < minGroupSize)
+                {
+                    continue;
+                }
+
+                // Pass 1: dominance-anchored groups (zero speculation); candidates are already in (BlockIndex, Order) order.
+                bool[] used = new bool[list.Count];
+                List<int> memberIndices = [];
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (used[i])
+                    {
+                        continue;
+                    }
+
+                    RawLoadCandidate anchor = list[i];
+                    memberIndices.Clear();
+                    memberIndices.Add(i);
+                    int minOff = anchor.Offset;
+                    int maxOff = anchor.Offset;
+                    int maxEnd = anchor.Offset + anchor.AccessBytes;
+
+                    for (int j = i + 1; j < list.Count; j++)
+                    {
+                        if (used[j])
+                        {
+                            continue;
+                        }
+
+                        RawLoadCandidate cand = list[j];
+                        if (!Dominates(anchor.Block, cand.Block, hasDom))
+                        {
+                            continue;
+                        }
+
+                        int newMin = Math.Min(minOff, cand.Offset);
+                        int newMaxEnd = Math.Max(maxEnd, cand.Offset + cand.AccessBytes);
+                        if (newMaxEnd - newMin > RawCoalesceMaxWindow)
+                        {
+                            continue;
+                        }
+
+                        minOff = newMin;
+                        maxOff = Math.Max(maxOff, cand.Offset);
+                        maxEnd = newMaxEnd;
+                        memberIndices.Add(j);
+                    }
+
+                    if (memberIndices.Count < minGroupSize)
+                    {
+                        continue;
+                    }
+
+                    ExtractCandidateBase(key, anchor, out Operand groupBaseLo, out Operand groupBaseHi, out Operand groupDynOff, out int groupDynMask);
+
+                    RawCoalesceGroup group = new(groupBaseLo, groupBaseHi, groupDynOff, groupDynMask, minOff, maxOff, maxEnd, anchor.Op, anchor.Block)
+                    {
+                        MemberCount = memberIndices.Count
+                    };
+                    foreach (int idx in memberIndices)
+                    {
+                        used[idx] = true;
+                        RawLoadCandidate m = list[idx];
+                        gtsContext.RawCoalesced[m.Op] = new RawCoalesceMember(group, m.Offset);
+                    }
+                }
+
+                // Pass 2: lowest-common-dominator (LCA) hoisting for sibling guarded blocks (e.g. sequential bounds-checked
+                // loads `if (cb_size >= k + 4) load(base + k)`). Requires >= 3 distinct blocks so 2-arm if/else pairs
+                // do not speculatively hoist, and verifies every required operand dominates the LCA block.
+                if (!hasDom)
+                {
+                    continue;
+                }
+
+                HashSet<BasicBlock> distinctBlocks = [];
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (used[i])
+                    {
+                        continue;
+                    }
+
+                    RawLoadCandidate seed = list[i];
+                    BasicBlock curLca = seed.Block;
+                    if (!TryResolveHoistBase(key, seed, curLca, defBlock, hasDom,
+                            out Operand baseLo, out Operand baseHi, out Operand dynOff, out int dynMask, out bool reconstructBindless))
+                    {
+                        continue;
+                    }
+
+                    memberIndices.Clear();
+                    memberIndices.Add(i);
+                    distinctBlocks.Clear();
+                    distinctBlocks.Add(seed.Block);
+                    int minOff = seed.Offset;
+                    int maxOff = seed.Offset;
+                    int maxEnd = seed.Offset + seed.AccessBytes;
+
+                    for (int j = i + 1; j < list.Count; j++)
+                    {
+                        if (used[j])
+                        {
+                            continue;
+                        }
+
+                        RawLoadCandidate cand = list[j];
+                        int newMin = Math.Min(minOff, cand.Offset);
+                        int newMaxEnd = Math.Max(maxEnd, cand.Offset + cand.AccessBytes);
+                        if (newMaxEnd - newMin > RawCoalesceMaxWindow)
+                        {
+                            continue;
+                        }
+
+                        BasicBlock nextLca = LowestCommonDominator(curLca, cand.Block);
+                        if (nextLca == null ||
+                            !TryResolveHoistBase(key, seed, nextLca, defBlock, hasDom,
+                                out Operand nextLo, out Operand nextHi, out Operand nextDyn, out int nextMask, out bool nextReconstruct))
+                        {
+                            continue;
+                        }
+
+                        curLca = nextLca;
+                        baseLo = nextLo;
+                        baseHi = nextHi;
+                        dynOff = nextDyn;
+                        dynMask = nextMask;
+                        reconstructBindless = nextReconstruct;
+                        minOff = newMin;
+                        maxOff = Math.Max(maxOff, cand.Offset);
+                        maxEnd = newMaxEnd;
+                        memberIndices.Add(j);
+                        distinctBlocks.Add(cand.Block);
+                    }
+
+                    if (memberIndices.Count < minGroupSize || distinctBlocks.Count < 3 || curLca == seed.Block)
+                    {
+                        continue;
+                    }
+
+                    RawCoalesceGroup group = new(baseLo, baseHi, dynOff, dynMask, minOff, maxOff, maxEnd, seed.Op, seed.Block, curLca, reconstructBindless)
+                    {
+                        MemberCount = memberIndices.Count
+                    };
+                    foreach (int idx in memberIndices)
+                    {
+                        used[idx] = true;
+                        RawLoadCandidate m = list[idx];
+                        gtsContext.RawCoalesced[m.Op] = new RawCoalesceMember(group, m.Offset);
+                    }
+                }
+            }
+
+            OptimizeLoopRawHoisting(gtsContext, blocks, defBlock, hasDom);
+        }
+
+        // Resolve (startLo, startHi, maxNeed) once for a <= 4 KiB window of coalesced raw loads into 5 registers (b0Lo, b0Hi, b1Lo, b1Hi, split).
+        // Takes the LCD-hoisted UnifiedHdr (args 3..12) and optional pre-resolved loop-invariant base (args 13..18).
+        private static int GetRawBaseFunction(GtsContext gtsContext, ResourceManager resourceManager, int mapBinding, bool fastInvBase = false)
+        {
+            if (fastInvBase)
+            {
+                if (gtsContext.RawBaseFastFunction >= 0)
+                {
+                    return gtsContext.RawBaseFastFunction;
+                }
+            }
+            else if (gtsContext.RawBaseFunction >= 0)
+            {
+                return gtsContext.RawBaseFunction;
+            }
+
+            EmitterContext context = new();
+            Operand startLo = Argument(0);
+            Operand startHi = Argument(1);
+            Operand maxNeed = Argument(2);
+            UnifiedHdr hdr = UnifiedHdrFromArgs(3);
+
+            int[] baseMem = resourceManager.GetRawBaseMemory();
+
+            if (fastInvBase)
+            {
+                int ibOff = 3 + UnifiedHdrWordCount;
+                Operand pLoLo = Argument(ibOff + 0);
+                Operand pLoHi = Argument(ibOff + 1);
+                Operand pHiLo = Argument(ibOff + 2);
+                Operand pHiHi = Argument(ibOff + 3);
+                Operand pDeltaLo = Argument(ibOff + 4);
+                Operand pDeltaHi = Argument(ibOff + 5);
+
+                Operand hasNeedF = context.ICompareNotEqual(maxNeed, Const(0));
+                Operand geLo = EmitCmpGe64(context, startLo, startHi, pLoLo, pLoHi);
+                Operand ltHi = EmitCmpLt64(context, startLo, startHi, pHiLo, pHiHi);
+                var (fRemLo, fRemHi) = EmitSub64(context, pHiLo, pHiHi, startLo, startHi, out _);
+                Operand fRemGeNeed = context.BitwiseOr(
+                    context.ICompareNotEqual(fRemHi, Const(0)),
+                    context.ICompareGreaterOrEqualUnsigned(fRemLo, maxNeed));
+                Operand fastOk = context.BitwiseAnd(context.BitwiseAnd(hasNeedF, context.BitwiseAnd(geLo, ltHi)), fRemGeNeed);
+
+                Operand lblFastMiss = Label();
+                context.BranchIfFalse(lblFastMiss, fastOk);
+                var (fb0Lo, fb0Hi) = EmitAdd64(context, startLo, startHi, pDeltaLo, pDeltaHi);
+                EmitSingleSpanRawBaseHit(context, baseMem, fb0Lo, fb0Hi);
+                context.MarkLabel(lblFastMiss);
+            }
+
+            var r0 = EmitUnifiedLookup(gtsContext, context, mapBinding, hdr, startLo, startHi, 1);
+            Operand hasNeed = context.ICompareNotEqual(maxNeed, Const(0));
+            Operand ok0 = context.BitwiseAnd(r0.Ok, hasNeed);
+            Operand b0Lo = context.ConditionalSelect(ok0, r0.HostLo, r0.ZbLo);
+            Operand b0Hi = context.ConditionalSelect(ok0, r0.HostHi, r0.ZbHi);
+
+            Operand rem0 = EmitClampedRem32(context, r0.HiLo, r0.HiHi, startLo, startHi);
+            Operand pageSplit = context.ISubtract(Const(4096), context.BitwiseAnd(startLo, Const(4095)));
+            Operand sp = context.ConditionalSelect(ok0, rem0, pageSplit);
+            Operand needS1 = context.BitwiseAnd(hasNeed, context.ICompareLessUnsigned(sp, maxNeed));
+
+            Operand lblStraddle = Label();
+            context.BranchIfTrue(lblStraddle, needS1);
+
+            EmitSingleSpanRawBaseHit(context, baseMem, b0Lo, b0Hi);
+
+            context.MarkLabel(lblStraddle);
+            var (p1Lo, p1Hi) = EmitAdd64(context, startLo, startHi, sp);
+            var r1 = EmitUnifiedLookup(gtsContext, context, mapBinding, hdr, p1Lo, p1Hi, 1);
+            // r1.Host = p1 + delta1 = start + sp + delta1 -> base1 = r1.Host - sp = start + delta1
+            var (h1Lo, h1Hi) = EmitSub64(context, r1.HostLo, r1.HostHi, sp, null, out _);
+            Operand b1Lo = context.ConditionalSelect(r1.Ok, h1Lo, r0.ZbLo);
+            Operand b1Hi = context.ConditionalSelect(r1.Ok, h1Hi, r0.ZbHi);
+            // Collapse split to 4096 when b0 == b1 so split < 4096 guarantees h0 != h1.
+            Operand sameBase = context.BitwiseAnd(
+                context.ICompareEqual(b0Lo, b1Lo),
+                context.ICompareEqual(b0Hi, b1Hi));
+            Operand spOut = context.ConditionalSelect(sameBase, Const(4096), sp);
+
+            StoreRawBaseMem(context, baseMem, b0Lo, b0Hi, b1Lo, b1Hi, spOut, null);
+            context.Return(spOut);
+
+            Function function = new(
+                ControlFlowGraph.Create(context.GetOperations()).Blocks,
+                fastInvBase ? "dmsh_raw_base_fast" : "dmsh_raw_base",
+                true,
+                3 + UnifiedHdrWordCount + (fastInvBase ? 6 : 0),
+                0);
+            int fnId = gtsContext.AddRawHelperFunction(function);
+            if (fastInvBase)
+            {
+                gtsContext.RawBaseFastFunction = fnId;
+            }
+            else
+            {
+                gtsContext.RawBaseFunction = fnId;
+            }
+            return fnId;
+        }
+
+        private static string RawKindSuffix(StorageKind kind, int vectorCount)
+        {
+            if (vectorCount > 1)
+            {
+                return $"_v{vectorCount}";
+            }
+            return kind switch
+            {
+                StorageKind.GlobalMemoryS8 => "_s8",
+                StorageKind.GlobalMemoryU8 => "_u8",
+                StorageKind.GlobalMemoryS16 => "_s16",
+                StorageKind.GlobalMemoryU16 => "_u16",
+                _ => string.Empty,
+            };
+        }
+
+        private static Operand EmitSmallIntExtract(EmitterContext context, StorageKind kind, Operand wordVal, Operand byteAddrLo)
+        {
+            Operand bitOffset = HelperFunctionManager.GetBitOffset(context, byteAddrLo);
+            return kind switch
+            {
+                StorageKind.GlobalMemoryS8 => context.BitfieldExtractS32(context.ShiftRightS32(wordVal, bitOffset), Const(0), Const(8)),
+                StorageKind.GlobalMemoryS16 => context.BitfieldExtractS32(context.ShiftRightS32(wordVal, bitOffset), Const(0), Const(16)),
+                StorageKind.GlobalMemoryU8 => context.BitwiseAnd(context.ShiftRightU32(wordVal, bitOffset), Const(byte.MaxValue)),
+                _ => context.BitwiseAnd(context.ShiftRightU32(wordVal, bitOffset), Const(ushort.MaxValue)),
+            };
+        }
+
+        // Zero-call inline load helper for coalesced raw loads using 5-reg zero-bank addressing (h0Lo, h0Hi, h1Lo, h1Hi, split).
+        // Takes no gmem_map binding and makes no noinline calls, so Metal/LLVM keeps struct loads straight-line.
+        // For giant groups (>64 members, e.g. PRAGMATA 171-184 back-to-back LoadRawOff), guarded=true emits a 1-branch BB barrier
+        // to work around Apple LLVM's AGX pre-RA superblock scheduler hoisting 171+ 64-bit pointers simultaneously (+1.5 KB spill).
+        private static int GetRawOffLoadFunction(GtsContext gtsContext, ResourceManager resourceManager, StorageKind kind, int vectorCount, bool guarded)
+        {
+            var key = (kind, vectorCount, guarded);
+            if (gtsContext.RawOffFunctions.TryGetValue(key, out int id))
+            {
+                return id;
+            }
+
+            bool isSmall = IsSmallInt(kind);
+            int accessBytes = RawAccessBytes(kind, vectorCount);
+            bool takesZb = (!guarded && accessBytes > 1) || (guarded && accessBytes == 1);
+            EmitterContext context = new();
+
+            Operand h0Lo = Argument(0);
+            Operand h0Hi = Argument(1);
+            Operand h1Lo = Argument(2);
+            Operand h1Hi = Argument(3);
+            Operand split = Argument(4);
+            Operand delta = Argument(5);
+            Operand zbLoArg = takesZb ? Argument(6) : null;
+            Operand zbHiArg = takesZb ? Argument(7) : null;
+
+            Operand EmitLoadAt(Operand ptrLo, Operand ptrHi)
+            {
+                if (vectorCount > 1)
+                {
+                    return context.Add(Instruction.Load, StorageKind.GlobalMemoryVector, Local(), ptrLo, ptrHi, Const(vectorCount), Const(resourceManager.GetRawVectorMemory()), delta);
+                }
+                if (isSmall)
+                {
+                    Operand rawWord = context.Add(Instruction.Load, StorageKind.GlobalMemory, Local(), ptrLo, ptrHi, delta, Const(1));
+                    return EmitSmallIntExtract(context, kind, rawWord, context.IAdd(ptrLo, delta));
+                }
+                return context.Add(Instruction.Load, StorageKind.GlobalMemory, Local(), ptrLo, ptrHi, delta);
+            }
+
+            Operand lblZero = guarded ? Label() : null;
+            Operand useLo;
+            Operand useHi;
+
+            if (accessBytes > 1)
+            {
+                Operand need = context.IAdd(delta, Const(accessBytes));
+                Operand in0Full = context.ICompareLessOrEqualUnsigned(need, split);
+                Operand in1Full = context.ICompareGreaterOrEqualUnsigned(delta, split);
+                if (guarded)
+                {
+                    context.BranchIfFalse(lblZero, context.BitwiseOr(in0Full, in1Full));
+                    useLo = context.ConditionalSelect(in0Full, h0Lo, h1Lo);
+                    useHi = context.ConditionalSelect(in0Full, h0Hi, h1Hi);
+                }
+                else
+                {
+                    useLo = context.ConditionalSelect(in0Full, h0Lo, context.ConditionalSelect(in1Full, h1Lo, zbLoArg));
+                    useHi = context.ConditionalSelect(in0Full, h0Hi, context.ConditionalSelect(in1Full, h1Hi, zbHiArg));
+                }
+            }
+            else
+            {
+                Operand in0 = context.ICompareLessUnsigned(delta, split);
+                useLo = context.ConditionalSelect(in0, h0Lo, h1Lo);
+                useHi = context.ConditionalSelect(in0, h0Hi, h1Hi);
+                if (guarded)
+                {
+                    Operand notZb = context.BitwiseOr(
+                        context.ICompareNotEqual(useLo, zbLoArg),
+                        context.ICompareNotEqual(useHi, zbHiArg));
+                    context.BranchIfFalse(lblZero, notZb);
+                }
+            }
+
+            context.Return(EmitLoadAt(useLo, useHi));
+
+            if (guarded)
+            {
+                context.MarkLabel(lblZero);
+                for (int k = 0; k < vectorCount - 1; k++)
+                {
+                    context.Store(StorageKind.LocalMemory, resourceManager.GetRawVectorMemory(), Const(k), Const(0));
+                }
+                context.Return(Const(0));
+            }
+
+            string name = "LoadRawOff" + RawKindSuffix(kind, vectorCount) + (guarded ? "_g" : string.Empty);
+            Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, name, true, takesZb ? 8 : 6, 0);
+            id = gtsContext.AddRawHelperFunction(function);
+            gtsContext.RawOffFunctions[key] = id;
+            return id;
+        }
+
+        private static LinkedListNode<INode> GenerateCoalescedRawLoad(
+            GtsContext gtsContext,
+            ResourceManager resourceManager,
+            IGpuAccessor gpuAccessor,
+            LinkedListNode<INode> node,
+            Operation operation,
+            RawCoalesceMember member)
+        {
+            if (!resourceManager.TryGetStorageBufferBinding(GmemMapCbSlot, 0, write: false, out int mapBinding))
+            {
+                return null;
+            }
+
+            resourceManager.Properties.UsesPhysicalPointers = true;
+            gpuAccessor.Log($"Global memory operation \"{operation.Inst}\" traced to no storage buffer: it goes through the memory pool table.");
+            FindPointerSite(resourceManager, gpuAccessor, operation);
+
+            RawCoalesceGroup g = member.Group;
+            if (g.Split == null)
+            {
+                void EmitSetup(Operation op)
+                {
+                    if (g.HoistBlock != null)
+                    {
+                        g.HoistBlock.Append(op);
+                    }
+                    else
+                    {
+                        node.List.AddBefore(node, op);
+                    }
+                }
+
+                Operand baseLo = g.BaseLo;
+                Operand baseHi = g.BaseHi;
+                if (g.ReconstructBindlessBase)
+                {
+                    (baseLo, baseHi) = EmitReconstructBindlessBase(EmitSetup, g.BaseLo, g.BaseHi);
+                }
+
+                Operand startLo, startHi, d0 = null, effDyn = null;
+                if (g.DynOff == null)
+                {
+                    if (g.MinOff == 0)
+                    {
+                        startLo = baseLo;
+                        startHi = baseHi;
+                    }
+                    else
+                    {
+                        startLo = Local();
+                        Operand lt = Local();
+                        Operand carry = Local();
+                        startHi = Local();
+                        EmitSetup(new Operation(Instruction.Add, startLo, baseLo, Const(g.MinOff)));
+                        EmitSetup(new Operation(Instruction.CompareLessU32, lt, startLo, baseLo));
+                        EmitSetup(new Operation(Instruction.ConditionalSelect, carry, lt, Const(1), Const(0)));
+                        EmitSetup(new Operation(Instruction.Add, startHi, baseHi, carry));
+                    }
+                }
+                else
+                {
+                    effDyn = g.DynOff;
+                    if (g.DynMask != -1)
+                    {
+                        effDyn = Local();
+                        EmitSetup(new Operation(Instruction.BitwiseAnd, effDyn, g.DynOff, Const(g.DynMask)));
+                    }
+                    if (g.MinOff == 0)
+                    {
+                        d0 = effDyn;
+                    }
+                    else
+                    {
+                        d0 = Local();
+                        EmitSetup(new Operation(Instruction.Add, d0, effDyn, Const(g.MinOff)));
+                    }
+                    startLo = Local();
+                    Operand lt = Local();
+                    Operand carry = Local();
+                    startHi = Local();
+                    EmitSetup(new Operation(Instruction.Add, startLo, baseLo, d0));
+                    EmitSetup(new Operation(Instruction.CompareLessU32, lt, startLo, baseLo));
+                    EmitSetup(new Operation(Instruction.ConditionalSelect, carry, lt, Const(1), Const(0)));
+                    EmitSetup(new Operation(Instruction.Add, startHi, baseHi, carry));
+                }
+
+                int maxNeed = g.MaxEnd - g.MinOff;
+                Operand effMaxNeed = Const(maxNeed);
+                if (effDyn != null && !DynOffCannotWrap(effDyn, g.MinOff, g.MaxOff))
+                {
+                    uint maxSpan = (uint)(g.MaxOff - g.MinOff);
+                    if (maxSpan > 0)
+                    {
+                        Operand noWrap = Local();
+                        effMaxNeed = Local();
+                        EmitSetup(new Operation(Instruction.CompareLessOrEqualU32, noWrap, d0, Const(unchecked((int)(uint.MaxValue - maxSpan)))));
+                        EmitSetup(new Operation(Instruction.ConditionalSelect, effMaxNeed, noWrap, Const(maxNeed), Const(0)));
+                    }
+                }
+
+                UnifiedHdr hdr = EnsureHoistedUnifiedHdr(gtsContext, mapBinding, node);
+                bool useFastInv = g.InvBase != null;
+                if (useFastInv)
+                {
+                    EnsureLoopInvBaseEmitted(gtsContext, resourceManager, mapBinding, g.InvBase, node);
+                }
+
+                int baseFn = GetRawBaseFunction(gtsContext, resourceManager, mapBinding, useFastInv);
+                int[] baseMem = resourceManager.GetRawBaseMemory();
+                Operand splitRet = Local();
+                Operand[] callArgs = new Operand[4 + UnifiedHdrWordCount + (useFastInv ? 6 : 0)];
+                callArgs[0] = Const(baseFn);
+                callArgs[1] = startLo;
+                callArgs[2] = startHi;
+                callArgs[3] = effMaxNeed;
+                int pos = 4;
+                hdr.CopyTo(callArgs, ref pos);
+                if (useFastInv)
+                {
+                    g.InvBase.CopyTo(callArgs, ref pos, includeMapIdx: false);
+                }
+                EmitSetup(new Operation(Instruction.Call, splitRet, callArgs));
+                var (h0Lo, h0Hi, h1Lo, h1Hi, split, _) = LoadRawBaseMem(EmitSetup, baseMem, loadSixth: false);
+
+                g.H0Lo = h0Lo;
+                g.H0Hi = h0Hi;
+                g.H1Lo = h1Lo;
+                g.H1Hi = h1Hi;
+                g.Split = split;
+            }
+
+            int vectorCount = (operation.StorageKind == StorageKind.GlobalMemory && operation.GlobalVectorCount > 1 && operation.GlobalVectorWord == 0)
+                ? operation.GlobalVectorCount
+                : 1;
+            bool guarded = g.MemberCount > 64;
+            int rawAccessBytes = RawAccessBytes(operation.StorageKind, vectorCount);
+            bool takesZb = (!guarded && rawAccessBytes > 1) || (guarded && rawAccessBytes == 1);
+            int offFn = GetRawOffLoadFunction(gtsContext, resourceManager, operation.StorageKind, vectorCount, guarded);
+
+            Operand ret = Local();
+            Operation callOp;
+            if (takesZb)
+            {
+                EnsureHoistedZb(gtsContext, mapBinding, node);
+                callOp = new(Instruction.Call, ret, Const(offFn), g.H0Lo, g.H0Hi, g.H1Lo, g.H1Hi, g.Split, Const(member.Delta), gtsContext.HoistedZbLo, gtsContext.HoistedZbHi);
+            }
+            else
+            {
+                callOp = new(Instruction.Call, ret, Const(offFn), g.H0Lo, g.H0Hi, g.H1Lo, g.H1Hi, g.Split, Const(member.Delta));
+            }
+
+            node.List.AddBefore(node, callOp);
+            operation.TurnIntoCopy(ret);
+            if (vectorCount > 1)
+            {
+                ReplaceRawVectorFollowers(resourceManager, node, operation);
+            }
+            return node;
         }
 
         // nxnative: the last entry of a multi-target helper's buffers whose misses go through the memory pool table (TryGenerateMultiTargetStorageOp); no constant buffer has slot 0xffff
@@ -1663,19 +3355,19 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return oldValue;
         }
 
-        private static SearchResult FindUniqueBaseAddressCb(GtsContext gtsContext, BasicBlock block, Operand globalAddress, bool needsOffset)
+        private static SearchResult FindUniqueBaseAddressCb(GtsContext gtsContext, BasicBlock block, Operand globalAddress, bool needsOffset, Operand globalAddressHigh = null)
         {
             if (gtsContext.RawOnly) return SearchResult.NotFound;
             globalAddress = Utils.FindLastOperation(globalAddress, block);
 
-            if (TryUnwrapHandle(gtsContext, globalAddress, block, out Operand handleCb))
+            if (TryUnwrapHandle(gtsContext, globalAddress, globalAddressHigh, block, out Operand handleCb))
             {
-                return GetBaseAddressCbWithOffset(handleCb, Const(0), 0, handle: true);
+                return GetBaseAddressCbWithOffset(gtsContext, handleCb, Const(0), 0, handle: true);
             }
 
             if (globalAddress.Type == OperandType.ConstantBuffer)
             {
-                return GetBaseAddressCbWithOffset(globalAddress, Const(0), 0);
+                return GetBaseAddressCbWithOffset(gtsContext, globalAddress, Const(0), 0);
             }
 
             Operation operation = globalAddress.AsgOp as Operation;
@@ -1707,9 +3399,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     offset = src1;
                 }
 
-                SearchResult result = TryUnwrapHandle(gtsContext, baseAddr, block, out Operand baseHandleCb)
-                    ? GetBaseAddressCbWithOffset(baseHandleCb, offset, 0, handle: true)
-                    : GetBaseAddressCbWithOffset(baseAddr, offset, 0);
+                SearchResult result = TryUnwrapHandle(gtsContext, baseAddr, globalAddressHigh, block, out Operand baseHandleCb)
+                    ? GetBaseAddressCbWithOffset(gtsContext, baseHandleCb, offset, 0, handle: true)
+                    : GetBaseAddressCbWithOffset(gtsContext, baseAddr, offset, 0);
                 if (result.Found)
                 {
                     return result;
@@ -1729,8 +3421,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // nxnative: a source that is a bindless constant buffer handle's address (handle << 4) stands for the handle's words as a base only. As the offset it stays the
             // shifted value: EA SPORTS FC 27's vertex shaders add c3[0].y << 4 to a storage buffer's c0 address, and an offset of c3[0].y read the wrong element
-            bool handle1 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src1, block), block, out Operand handleCb1);
-            bool handle2 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src2, block), block, out Operand handleCb2);
+            bool handle1 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src1, block), globalAddressHigh, block, out Operand handleCb1);
+            bool handle2 = TryUnwrapHandle(gtsContext, Utils.FindLastOperation(src2, block), globalAddressHigh, block, out Operand handleCb2);
             Operand base1 = handle1 ? handleCb1 : src1;
             Operand base2 = handle2 ? handleCb2 : src2;
 
@@ -1747,31 +3439,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // NVN2's push constants (c[24]) hold addresses too: PRAGMATA's compute shaders add an offset from c1 to a buffer entry the game pushed (push block 1), and the c1
             // operand, the shader's own constants, was taken for the base (its first word, 8): the buffer had no slot and the shader did not load
-            if (base1.Type == OperandType.ConstantBuffer && base2.Type == OperandType.ConstantBuffer &&
-                IsAddressCb(base1.GetCbufSlot()) && !IsAddressCb(base2.GetCbufSlot()))
+            if (CanHoldBaseAddress(gtsContext, base1) && (!CanHoldBaseAddress(gtsContext, base2) ||
+                (IsAddressCb(base1.GetCbufSlot()) && !IsAddressCb(base2.GetCbufSlot()))))
             {
-                return GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
+                return GetBaseAddressCbWithOffset(gtsContext, base1, src2, constOffset, handle1);
             }
 
-            if (base1.Type != OperandType.ConstantBuffer ||
-                (base1.Type == OperandType.ConstantBuffer && base2.Type == OperandType.ConstantBuffer) ||
-                (base2.Type == OperandType.ConstantBuffer && IsAddressCb(base2.GetCbufSlot())))
-            {
-                return GetBaseAddressCbWithOffset(base2, src1, constOffset, handle2);
-            }
-
-            return GetBaseAddressCbWithOffset(base1, src2, constOffset, handle1);
+            return GetBaseAddressCbWithOffset(gtsContext, base2, src1, constOffset, handle2);
         }
 
-        // nxnative: a bindless constant buffer read's address is the handle << 4 (InstEmitAmpere.cs ABindlessConstant, the low word: the handle's low word << 4). When the
-        // handle is a constant buffer's words (c[0]'s uniform entries, a graphics stage's uniform bank mapped there, or a handle the game pushed into c[24]), the access is traced
-        // to them as to an address, with SearchResult.Handle: the host decodes the handle it reads there (nvn_mtl.m NVN_RB_SBUFQ / NVN_RB_SBUFU), and a multi-target helper
-        // compares the decoded address and size. Maxwell (NVN1) code has no bindless constant buffers: there a word << 4 is an offset or plain arithmetic, never a handle
-        private static bool TryUnwrapHandle(GtsContext gtsContext, Operand value, BasicBlock block, out Operand handleCb)
+        // nxnative: a bindless constant buffer read's address is the handle << 4 (InstEmitAmpere.cs ABindlessConstant, the low word: the handle's low word << 4, and the high
+        // word: ((hi << 4) | (lo >> 28)) & 0x1ffff, plus optional carry). Requiring the matching high word ensures a 16-byte-strided integer offset in a push constant
+        // (c[24][off] << 4, e.g. Indiana Jones's terrain LOD and hair-strand compute shaders adding it to a UBO 64-bit buffer pointer) is never mistaken for a bindless handle base.
+        private static bool TryUnwrapHandle(GtsContext gtsContext, Operand value, Operand globalAddressHigh, BasicBlock block, out Operand handleCb)
         {
             handleCb = null;
 
             if (gtsContext.Ampere &&
+                globalAddressHigh != null &&
                 value.AsgOp is Operation shift &&
                 shift.Inst == Instruction.ShiftLeft &&
                 shift.GetSource(1).Type == OperandType.Constant &&
@@ -1779,12 +3464,48 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             {
                 Operand source = Utils.FindLastOperation(shift.GetSource(0), block);
 
-                if (source.Type == OperandType.ConstantBuffer)
+                if (source.Type == OperandType.ConstantBuffer &&
+                    MatchesBindlessHandleHigh(value, source, globalAddressHigh, block))
                 {
                     handleCb = source;
 
                     return true;
                 }
+            }
+
+            return false;
+        }
+
+        private static bool MatchesBindlessHandleHigh(Operand baseLo, Operand handleLoCb, Operand addrHigh, BasicBlock block)
+        {
+            static bool MatchOne(Operand loOp, Operand loCb, Operand candidate, BasicBlock blk)
+            {
+                if (!TryMatchBindlessHandleBase(loOp, candidate, out Operand hLo, out Operand hHi))
+                {
+                    return false;
+                }
+
+                hLo = Utils.FindLastOperation(hLo, blk);
+                hHi = Utils.FindLastOperation(hHi, blk);
+
+                return hLo.Type == OperandType.ConstantBuffer &&
+                    hLo.Value == loCb.Value &&
+                    hHi.Type == OperandType.ConstantBuffer &&
+                    hHi.GetCbufSlot() == loCb.GetCbufSlot() &&
+                    hHi.GetCbufOffset() == loCb.GetCbufOffset() + 1;
+            }
+
+            Operand hi = Utils.FindLastOperation(addrHigh, block);
+
+            if (MatchOne(baseLo, handleLoCb, hi, block))
+            {
+                return true;
+            }
+
+            if (hi.AsgOp is Operation add && add.Inst == Instruction.Add)
+            {
+                return MatchOne(baseLo, handleLoCb, Utils.FindLastOperation(add.GetSource(0), block), block) ||
+                       MatchOne(baseLo, handleLoCb, Utils.FindLastOperation(add.GetSource(1), block), block);
             }
 
             return false;
@@ -1815,9 +3536,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             return SearchResult.NotFound;
         }
 
-        private static SearchResult GetBaseAddressCbWithOffset(Operand baseAddress, Operand offset, int constOffset, bool handle = false)
+        // c1 supplied by the shader package contains literals. Treating them as a binding can also give later reloads the wrong provenance when a local spill word is reused.
+        // c0[0x900..0x9ff] (DMSH_C0_AS) holds NVN2 acceleration structure guest addresses, not storage buffer descriptors: reads through them go through gmem_map.
+        private static bool CanHoldBaseAddress(GtsContext gtsContext, Operand operand) => operand.Type == OperandType.ConstantBuffer &&
+            (operand.GetCbufSlot() != ShaderConstantsCb || !gtsContext.HasEmbeddedConstants) &&
+            !(operand.GetCbufSlot() == DriverReservedCb && operand.GetCbufOffset() >= (0x900 / 4));
+
+        private static SearchResult GetBaseAddressCbWithOffset(GtsContext gtsContext, Operand baseAddress, Operand offset, int constOffset, bool handle = false)
         {
-            if (baseAddress.Type == OperandType.ConstantBuffer)
+            if (CanHoldBaseAddress(gtsContext, baseAddress))
             {
                 int sbCbSlot = baseAddress.GetCbufSlot();
                 int sbCbOffset = baseAddress.GetCbufOffset();

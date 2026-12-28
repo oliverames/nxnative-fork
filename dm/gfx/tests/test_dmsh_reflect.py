@@ -57,16 +57,26 @@ class BufferImageOffsets(unittest.TestCase):
                   '    texture2d<uint, access::write> cp_i_tcb_4A_r32ui [[id(2)]];\n'
                   '    texture_buffer<uint, access::write> cp_i_cb3_A_r32ui [[id(3)]];\n'
                   '    texture_buffer<uint, access::write> cp_i_tcb_4C_r32ui [[id(4)]];\n'
-                  '};\n')
+                  '    texture2d<float, access::write> cp_i_cb24_44_ [[id(5)]];\n'
+                  '    texture_buffer<uint, access::read_write> cp_i_cb24_48_r32ui [[id(6)]];\n'
+                  '    texture2d<float, access::write> cp_i_cb24_200_ [[id(7)]];\n'
+                  '};\n'
+                  'void f() { cp_i_cb24_48_r32ui.atomic_fetch_add(0, 1u); }\n')
         res = {'sbufs': [], 'images': [
             {'binding': 1, 'cbuf_slot': -1, 'handle': 0x48, 'tbx': 0},
             {'binding': 2, 'cbuf_slot': -1, 'handle': 0x4A},
             {'binding': 3, 'cbuf_slot': 3, 'handle': 0xA, 'tbx': 1},
-            {'binding': 4, 'cbuf_slot': -1, 'handle': 0x4C}]}   # past the table: no index
+            {'binding': 4, 'cbuf_slot': -1, 'handle': 0x4C},   # past the table: no index
+            {'binding': 5, 'cbuf_slot': 24, 'handle': 0x44},
+            {'binding': 6, 'cbuf_slot': 24, 'handle': 0x48, 'tbx': 2}]}
         got = REFLECT('synthetic', 'cs', source, res)
         self.assertEqual([(b['kind'], b.get('tbx')) for b in got],
-                         [(dmsh_abi.KIND_TBIAS, None), (dmsh_abi.KIND_IMG, 0), (dmsh_abi.KIND_IMG, None), (dmsh_abi.KIND_IMG_UBO, 1), (dmsh_abi.KIND_IMG, None)])
-        self.assertEqual([b.get('reg') for b in got[1:]], [0, 1, 0, 2])
+                         [(dmsh_abi.KIND_TBIAS, None), (dmsh_abi.KIND_IMG, 0), (dmsh_abi.KIND_IMG, None), (dmsh_abi.KIND_IMG_UBO, 1), (dmsh_abi.KIND_IMG, None),
+                          (dmsh_abi.KIND_IMG_PUSH, None), (dmsh_abi.KIND_IMG_PUSH, 2), (dmsh_abi.KIND_IMG, None)])
+        self.assertEqual([b.get('reg') for b in got[1:5]], [0, 1, 0, 2])
+        self.assertEqual((got[5]['off'], got[5].get('reg'), got[5].get('atomic')), (0x110, None, None))
+        self.assertEqual((got[6]['off'], got[6].get('reg'), got[6].get('atomic')), (0x120, None, True))
+        self.assertIsNone(got[7].get('reg'))   # past DMSH_PUSH_BLOCKS * DMSH_PUSH_SIZE stays unresolved
 
     def test_slot_must_match(self):   # the same handle word in another constant buffer is another image
         res = {'images': [{'binding': 1, 'cbuf_slot': 3, 'handle': 0x48, 'tbx': 0}]}
@@ -114,23 +124,33 @@ class BufferImageOffsets(unittest.TestCase):
         self.assertEqual((got[1]['tbx'], got[1]['fetch1d']), (0, True))
 
     def test_buffer_texture_arrays(self):
-        # An array of buffer textures (a dynamic slot array, cb0_40000000; an array of the driver table's handles, cb2) takes an entry per element from its first; an array of
-        # other textures with the same handle takes none, and the table is as long as the entries, in uint4s
+        # An array of buffer textures (a proven c2 dynamic slot array, cb0_40000000; an array of the driver table's handles, cb2) takes an entry per element from its first;
+        # an unproven cb0_40000000 array stays unresolved (tbuf with reg=None / '?') and is refused at load time
         source = ('struct spvDescriptorSetBuffer0\n{\n'
                   f'    constant _17* vp_c{dmsh_abi.TBIAS_BANK} [[id(0)]];\n'
                   '    array<texture_buffer<float>, 32> vp_tb_cb0_40000000 [[id(1)]];\n'
-                  '    array<texture2d<float>, 32> vp_t2d_cb0_40000000 [[id(33)]];\n'
-                  '    array<texture_buffer<uint>, 301> vp_tb_cb2_0 [[id(65)]];\n'
+                  '    array<sampler, 32> vp_s_cb0_40000000 [[id(33)]];\n'
+                  '    array<texture2d<float>, 32> vp_t2d_cb0_40000000 [[id(65)]];\n'
+                  '    array<texture_buffer<uint>, 301> vp_tb_cb2_0 [[id(97)]];\n'
                   '};\n')
         res = {'sbufs': [], 'images': [], 'textures': [
-            {'binding': 1, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'tbx': 0},
-            {'binding': 2, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32},
-            {'binding': 3, 'cbuf_slot': 2, 'handle': 0, 'array': 301, 'tbx': 32}]}
+            {'binding': 1, 'type': 6, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'tbx': 0, 'c2_slots': True},
+            {'binding': 33, 'type': 0, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'c2_slots': True},
+            {'binding': 65, 'type': 2, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32},
+            {'binding': 97, 'type': 6, 'cbuf_slot': 2, 'handle': 0, 'array': 301, 'tbx': 32}]}
         got = {b['msl_name']: b for b in REFLECT('synthetic', 'vs', source, res)}
         self.assertEqual(got[f'vp_c{dmsh_abi.TBIAS_BANK}']['n'], 336)   # 32 + 301 entries, to whole uint4s
-        self.assertEqual(got['vp_tb_cb0_40000000'].get('tbx'), 0)
+        self.assertEqual((got['vp_tb_cb0_40000000']['kind'], got['vp_tb_cb0_40000000'].get('tbx')), (dmsh_abi.KIND_TEX_C2D, 0))
+        self.assertEqual(got['vp_s_cb0_40000000']['kind'], dmsh_abi.KIND_SAMP_C2D)
         self.assertIsNone(got['vp_t2d_cb0_40000000'].get('tbx'))
         self.assertEqual((got['vp_tb_cb2_0']['kind'], got['vp_tb_cb2_0'].get('tbx')), (dmsh_abi.KIND_TEX_C2A, 32))
+        # Without c2_slots proof, cb0_40000000 stays unresolved so the host rejects it
+        unproven = {'sbufs': [], 'images': [], 'textures': [
+            {'binding': 1, 'type': 6, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'tbx': 0},
+            {'binding': 33, 'type': 0, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32}]}
+        got_u = {b['msl_name']: b for b in REFLECT('synthetic', 'vs', source, unproven)}
+        self.assertEqual((got_u['vp_tb_cb0_40000000']['kind'], got_u['vp_tb_cb0_40000000'].get('reg')), (dmsh_abi.KIND_TBUF, None))
+        self.assertEqual(got_u['vp_s_cb0_40000000']['kind'], dmsh_abi.KIND_UNKNOWN)
 
 
 class PoolTable(unittest.TestCase):
@@ -178,7 +198,19 @@ class PoolTable(unittest.TestCase):
         self.assertEqual([(b['kind'], b['rw']) for b in got], [('gmem_map', True), ('gmem_log', True)])
 
 
-class DriverTableArrays(unittest.TestCase):
+class MemberPrefix(unittest.TestCase):
+    def test_matches_the_trailing_member_chain(self):
+        # The `a.b.` before a name, as re.search(r'([\w.]+)\.$', code[:at]) found it
+        import random, re
+        rng = random.Random(7)
+        for _ in range(20000):
+            code = ''.join(rng.choice('ab_9. ([;') for _ in range(rng.randint(0, 12)))
+            m = re.search(r'([\w.]+)\.$', code)
+            self.assertEqual(dmsh_reflect._member_prefix(code, len(code)), m.start() if m else len(code), code)
+        self.assertEqual(dmsh_reflect._member_prefix('x = spvDescriptorSet0.cp_c0', 22), 4)
+
+
+class DriverTableBindings(unittest.TestCase):
     def reflect(self, members):
         source = 'struct spvDescriptorSetBuffer0\n{\n' + ''.join(f'    {t} {n} [[id({i})]];\n' for t, n, i in members) + '};\n'
         return REFLECT('synthetic', 'ps', source, {'sbufs': []})
@@ -195,6 +227,21 @@ class DriverTableArrays(unittest.TestCase):
         got = self.reflect([('array<texture2d<float>, 301>', 'fp_t2d_cb262146_10570000', 0)])
         self.assertNotEqual(got[0]['kind'], 'tex_c2a')
 
+    def test_direct_handle_in_sampler_table(self):
+        tex, samp, twin = self.reflect([
+            ('texture2d<float>', 'fp_t_tcb_15C', 0),
+            ('sampler', 'fp_t_tcb_15CSmplr', 1),
+            ('sampler', 'fp_t_tcb_15CSmplr_w', 2),
+        ])
+        self.assertEqual((tex['kind'], tex['off']), ('tex_c2a', 0x570))
+        self.assertEqual((samp['kind'], samp['reg']), ('samp', 1))
+        self.assertEqual((twin['kind'], twin['reg'], twin['border_bit']), ('samp', 1, 0))
+
+    def test_direct_handle_outside_sampler_table_stays_unresolved(self):
+        tex, samp = self.reflect([('texture2d<float>', 'fp_t_tcb_25A', 0), ('sampler', 'fp_t_tcb_25ASmplr', 1)])
+        self.assertEqual((tex['kind'], tex['reg']), ('tex', None))
+        self.assertEqual((samp['kind'], samp['reg']), ('samp_tex', None))
+
 
 class UniformArraysWithDriverSampler(unittest.TestCase):
     def test_sampler_word_in_c2(self):   # Kirby Air Riders' shadows: texture handles in c[6], the separate sampler word at c2 byte 0x570
@@ -204,7 +251,7 @@ class UniformArraysWithDriverSampler(unittest.TestCase):
         self.assertEqual((samp['kind'], samp['reg'], samp['off'], samp['soff'], samp['sreg']), ('samp_ubo', 3, 0, 0x570, dmsh_abi.SREG_C2))
 
 
-class SeparateSamplerIds(unittest.TestCase):   # handle type 2: the texture word in c2, the sampler a raw SeparateSamplerId in a word of a uniform buffer
+class SeparateSamplerIds(unittest.TestCase):   # handle type 2: the sampler's uniform word holds the ID before shifting it into the handle
     def reflect(self, name):
         source = f'struct spvDescriptorSetBuffer0\n{{\n    texture2d<float> {name} [[id(0)]];\n    sampler {name}Smplr [[id(1)]];\n}};\n'
         return REFLECT('synthetic', 'ps', source, {'sbufs': []})
@@ -224,6 +271,11 @@ class SeparateSamplerIds(unittest.TestCase):   # handle type 2: the texture word
         tex, samp = self.reflect('fp_t_cb720898_2004005A')
         self.assertEqual(tex['reg'], 128)
         self.assertEqual((samp['reg'], samp['off']), (7, 0x40))
+
+    def test_texture_and_sampler_both_in_game_uniforms(self):
+        tex, samp = self.reflect('fp_t_cb393220_20E10012')
+        self.assertEqual((tex['kind'], tex['reg'], tex['off'], tex['sreg'], tex['soff'], tex['raw_id']), ('tex_ubo', 1, 0x48, 2, 0xe10, True))
+        self.assertEqual((samp['kind'], samp['reg'], samp['off'], samp['sreg'], samp['soff'], samp['raw_id']), ('samp_ubo', 2, 0xe10, 1, 0x48, True))
 
     def test_other_handle_types_carry_no_raw_id(self):   # type 1 with the same slots stays a separate texture + separate sampler pair
         _, samp = self.reflect('fp_t_cb720898_1000005A')
@@ -273,6 +325,213 @@ class DriverReads(unittest.TestCase):
 
     def test_index_reassigned_in_a_loop_stays_dynamic(self):
         self.assertEqual(UNFILLABLE(self.SAMPLE_BYTE.replace('int _148', '_146 = 7u;\nint _148')), ['c0 dynamic index'])
+
+
+class DomainStorageBuffers(unittest.TestCase):
+    def test_ds_storage_buffers_resolve_from_c0_0x310(self):
+        src = (
+            'struct tep_s0 { uint _m0[1]; };\n'
+            'struct tep_s1 { uint _m0[1]; };\n'
+            'struct spvDescriptorSetBuffer0 {\n'
+            '    device tep_s0* tep_s0 [[id(0)]];\n'
+            '    device tep_s1* tep_s1 [[id(1)]];\n'
+            '};\n'
+        )
+        res = {
+            'sbufs': [
+                {'binding': 4, 'cb_slot': 0, 'cb_offset': 0x310 // 4, 'flags': 0, 'slot': 0},
+                {'binding': 6, 'cb_slot': 0, 'cb_offset': 0x330 // 4, 'flags': 1, 'slot': 1},
+            ],
+        }
+        binds = dmsh_reflect.reflect('test_ds', 'ds', src, res)
+        self.assertEqual([(b['kind'], b['reg'], b['rw']) for b in binds], [('sbuf', 0, False), ('sbuf', 2, True)])
+
+
+class ImagePoolMarks(unittest.TestCase):
+    def test_writable_non_buffer_image_pool_is_marked(self):
+        src = (
+            'struct spvDescriptorSetBuffer0\n{\n'
+            '    array<texture2d<float, access::write>, 1048576> cp_i2d_cb0_40000000 [[id(0)]];\n'
+            '    array<texture2d<float, access::read>, 1048576> cp_i2dr_cb0_40000000 [[id(1048576)]];\n'
+            '    array<texture_buffer<uint, access::write>, 1048576> cp_ib_cb0_40000000 [[id(2097152)]];\n'
+            '};\n'
+            'kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n{\n'
+            '    spvDescriptorSet0.cp_i2d_cb0_40000000[1u].write(float4(1.0), uint2(0u));\n'
+            '    float4 a = spvDescriptorSet0.cp_i2dr_cb0_40000000[2u].read(uint2(0u));\n'
+            '    spvDescriptorSet0.cp_ib_cb0_40000000[3u].write(uint4(1u), 0u);\n'
+            '}\n'
+        )
+        out = dmsh_reflect.pool_arrays(src)
+        self.assertIn('dm_pool_mark(spvDescriptorSet0.cp_i2d_cb0_40000000,', out)
+        self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_i2dr_cb0_40000000,', out)
+        self.assertNotIn('dm_pool_mark(spvDescriptorSet0.cp_ib_cb0_40000000,', out)
+
+    def test_fullscreen_tri_detects_vertex_id_and_rejects_unsafe_cases(self):
+        # RE Engine baseVertex-subtracting fullscreen triangle: (-1,1), (3,1), (-1,-3) -> CW in NDC, z in [0,1] for both modes.
+        re_vs = (
+            'vertex main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint gl_VertexIndex [[vertex_id]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.x = 0.0;\n'
+            '    out.gl_Position.y = 0.0;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    float _36 = as_type<float>(int(gl_VertexIndex));\n'
+            '    int _39 = ~as_type<int>((*spvDescriptorSet0.vp_c0)._m0[100].x);\n'
+            '    int _41 = as_type<int>(_36) + _39;\n'
+            '    int _43 = _41 + 1;\n'
+            '    int _45 = _43 << 1;\n'
+            '    int _47 = _43 & 2;\n'
+            '    int _49 = _45 & 2;\n'
+            '    float _51 = float(uint(_47));\n'
+            '    float _53 = float(uint(_49));\n'
+            '    float _55 = _51 * (-2.0);\n'
+            '    float _57 = _53 * 2.0;\n'
+            '    float _59 = _55 + 1.0;\n'
+            '    float _61 = _57 + (-1.0);\n'
+            '    out.gl_Position.x = _61;\n'
+            '    out.gl_Position.y = _59;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        self.assertEqual(dmsh_reflect.fullscreen_tri(re_vs), 1 | 4 | 8)
+        self.assertEqual(dmsh_reflect.raster_facts('vs', re_vs).get('fs_tri'), 1 | 4 | 8)
+
+        # CCW fullscreen triangle with z = -0.5: valid in GL main0 (maps to 0.25), out of [0,1] in main0_z.
+        ccw_vs = (
+            'vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    int _1 = int(gl_VertexIndex) << 1;\n'
+            '    int _2 = _1 & 2;\n'
+            '    int _3 = int(gl_VertexIndex) & 2;\n'
+            '    float _4 = float(_2) * 2.0;\n'
+            '    float _5 = float(_3) * 2.0;\n'
+            '    out.gl_Position.x = _4 - 1.0;\n'
+            '    out.gl_Position.y = _5 - 1.0;\n'
+            '    out.gl_Position.z = -0.5;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        self.assertEqual(dmsh_reflect.fullscreen_tri(ccw_vs), 1 | 2 | 4)
+
+        # Uniform-scaled position must be rejected.
+        uniform_vs = re_vs.replace('out.gl_Position.x = _61;', 'out.gl_Position.x = _61 * (*spvDescriptorSet0.vp_c4)._m0[0].x;')
+        self.assertEqual(dmsh_reflect.fullscreen_tri(uniform_vs), 0)
+
+        # Clip distances or branched position writes must be rejected.
+        self.assertEqual(dmsh_reflect.fullscreen_tri(re_vs.replace('out.gl_Position.z = 0.0;', 'out.gl_Position.z = 0.0; // clip_distance')), 0)
+        branch_pos_vs = re_vs.replace('out.gl_Position.x = _61;', 'if (gl_VertexIndex == 0u) { out.gl_Position.x = _61; }')
+        self.assertEqual(dmsh_reflect.fullscreen_tri(branch_pos_vs), 0)
+
+        # Small non-covering triangle must be rejected.
+        small_vs = ccw_vs.replace('float _4 = float(_2) * 2.0;', 'float _4 = float(_2) * 0.5;')
+        self.assertEqual(dmsh_reflect.fullscreen_tri(small_vs), 0)
+
+    def test_fullscreen_tri_bitcasts_constants_with_bit_31_set(self):
+        # as_type<float> of an int/uint whose bit 31 is set (-1.0f is 0xBF800000): _i2f packs the masked pattern as an unsigned 32-bit
+        # integer. struct.pack('<i', 0xBF800000) raised struct.error and stopped the shader build (Apollo Justice: Ace Attorney Trilogy).
+        bitcast_vs = (
+            'vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    int _1 = int(gl_VertexIndex) << 1;\n'
+            '    int _2 = _1 & 2;\n'
+            '    int _3 = int(gl_VertexIndex) & 2;\n'
+            '    float _4 = float(_2) * 2.0;\n'
+            '    float _5 = float(_3) * 2.0;\n'
+            '    float _6 = as_type<float>(3212836864u);\n'
+            '    float _7 = as_type<float>(-1082130432);\n'
+            '    out.gl_Position.x = _4 + _6;\n'
+            '    out.gl_Position.y = _5 + _7;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    return out;\n'
+            '}\n'
+        )
+        self.assertEqual(dmsh_reflect.fullscreen_tri(bitcast_vs), 1 | 2 | 4 | 8)
+
+    def test_fullscreen_tri_rejects_non_finite_and_handles_f32_overflow(self):
+        # NaN / Inf positions must never pass as a fullscreen triangle, and float32 overflow or int(Inf/NaN) must not crash reflection.
+        for expr in (
+            'as_type<float>(2143289344u)',      # +NaN
+            'as_type<float>(4290772992u)',      # -NaN (bit 31 set)
+            'as_type<float>(2139095040u)',      # +Inf
+            '1.0e30 * 1.0e30',                  # float32 overflow -> +Inf
+            'float(int(as_type<float>(2139095040u)))',   # int(+Inf) -> unprovable, no OverflowError
+            'float(uint(as_type<float>(2143289344u)))',  # uint(NaN) -> unprovable, no ValueError
+        ):
+            vs = (
+                'vertex main0_out main0(uint gl_VertexIndex [[vertex_id]])\n'
+                '{\n'
+                '    main0_out out = {};\n'
+                f'    out.gl_Position.x = {expr};\n'
+                f'    out.gl_Position.y = {expr};\n'
+                '    out.gl_Position.z = 0.0;\n'
+                '    out.gl_Position.w = 1.0;\n'
+                '    return out;\n'
+                '}\n'
+            )
+            self.assertEqual(dmsh_reflect.fullscreen_tri(vs), 0, expr)
+
+    def test_pos_expr_extracts_ue5_screen_pass_and_rejects_unsafe_cases(self):
+        ue_vs = (
+            'struct main0_in\n{\n'
+            '    float4 m_22 [[attribute(0)]];\n'
+            '    float4 m_24 [[attribute(1)]];\n'
+            '};\n'
+            'vertex main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])\n'
+            '{\n'
+            '    main0_out out = {};\n'
+            '    out.gl_Position.x = 0.0;\n'
+            '    out.gl_Position.y = 0.0;\n'
+            '    out.gl_Position.z = 0.0;\n'
+            '    out.gl_Position.w = 1.0;\n'
+            '    float _41 = in.m_22.x;\n'
+            '    float _43 = in.m_22.y;\n'
+            '    float _49 = in.m_22.z;\n'
+            '    float _51 = in.m_22.w;\n'
+            '    float _53 = _43 * (*spvDescriptorSet0.vp_c4)._m0[0].y;\n'
+            '    float _55 = _41 * (*spvDescriptorSet0.vp_c4)._m0[0].x;\n'
+            '    float _57 = _53 + (*spvDescriptorSet0.vp_c4)._m0[0].w;\n'
+            '    float _59 = _55 + (*spvDescriptorSet0.vp_c4)._m0[0].z;\n'
+            '    float _65 = _57 * 2.0;\n'
+            '    float _67 = _59 * 2.0;\n'
+            '    float _73 = _65 * (*spvDescriptorSet0.vp_c4)._m0[2].y;\n'
+            '    float _75 = _67 * (*spvDescriptorSet0.vp_c4)._m0[2].x;\n'
+            '    out.gl_Position.z = _49;\n'
+            '    float _77 = _73 + (-1.0);\n'
+            '    float _79 = _75 + (-1.0);\n'
+            '    out.gl_Position.w = _51;\n'
+            '    float _81 = -_77;\n'
+            '    float _83 = (-0.0) + _81;\n'
+            '    float _99 = rsqrt(1.0 + in.m_24.x);\n'
+            '    out.m_27.x = _99;\n'
+            '    out.gl_Position.x = _79;\n'
+            '    out.gl_Position.y = _83;\n'
+            '    out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5);\n'
+            '    return out;\n'
+            '}\n'
+        )
+        pe = dmsh_reflect.pos_expr(ue_vs)
+        self.assertIsNotNone(pe)
+        self.assertEqual(pe['attr'], 0)
+        self.assertEqual(pe['z_remap'], 1)
+        self.assertEqual(pe['ops'][0], [['a', 0], ['u', 1, 0], ['*'], ['u', 1, 8], ['+'], ['c', 2.0], ['*'], ['u', 1, 32], ['*'], ['c', -1.0], ['+']])
+        self.assertEqual(pe['ops'][1], [['a', 1], ['u', 1, 4], ['*'], ['u', 1, 12], ['+'], ['c', 2.0], ['*'], ['u', 1, 36], ['*'], ['c', -1.0], ['+'], ['n']])
+        self.assertEqual(pe['ops'][2], [['a', 2]])
+        self.assertEqual(pe['ops'][3], [['a', 3]])
+        self.assertEqual(dmsh_reflect.raster_facts('vs', ue_vs).get('pos_expr'), pe)
+
+        # Reject multiple attributes contributing to gl_Position, clip distances, branches, or non-float attributes.
+        two_attr = ue_vs.replace('float _43 = in.m_22.y;', 'float _43 = in.m_24.y;')
+        self.assertIsNone(dmsh_reflect.pos_expr(two_attr))
+        self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('out.gl_Position.w = 1.0;', 'out.gl_Position.w = 1.0; // clip_distance')))
+        self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('out.gl_Position.x = _79;', 'if (_41 > 0.0) { out.gl_Position.x = _79; }')))
+        self.assertIsNone(dmsh_reflect.pos_expr(ue_vs.replace('float4 m_22', 'uint4 m_22')))
 
 
 if __name__ == '__main__':

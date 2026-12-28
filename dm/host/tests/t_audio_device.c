@@ -185,7 +185,7 @@ static OSStatus mock_aogpds(AudioObjectID id, const AudioObjectPropertyAddress *
     return kAudioHardwareUnknownPropertyError;   // device lists: none (DM_AUDIO_DEVICE is unset here)
 }
 static OSStatus mock_init(AudioUnit au) { assert(au == fake_au()); return unit.init_error; }
-static dispatch_semaphore_t start_entered, start_allowed, guest_returned, device_stopped, guest_closed, device_disposed;
+static dispatch_semaphore_t start_entered, start_allowed, stop_entered, stop_allowed, guest_returned, device_stopped, guest_closed, device_disposed;
 static OSStatus start_result;
 static OSStatus mock_start(AudioUnit au) {
     assert(au == fake_au());
@@ -194,7 +194,11 @@ static OSStatus mock_start(AudioUnit au) {
     return start_result;
 }
 static OSStatus mock_stop(AudioUnit au) {
-    assert(au == fake_au()); dispatch_semaphore_signal(device_stopped); return noErr;
+    assert(au == fake_au());
+    if (stop_entered) dispatch_semaphore_signal(stop_entered);
+    if (stop_allowed) dispatch_semaphore_wait(stop_allowed, DISPATCH_TIME_FOREVER);
+    dispatch_semaphore_signal(device_stopped);
+    return noErr;
 }
 static OSStatus mock_uninit(AudioUnit au) {
     assert(au == fake_au() && !unit.device_listener && !unit.format_listener); return noErr;
@@ -212,7 +216,9 @@ void *objmap_get(const void *key) { assert(key == object.key); return object.val
 void objmap_put(const void *key, void *value) { assert(!object.key); object.key = key; object.value = value; }
 void *objmap_del(const void *key) { assert(key == object.key); void *value = object.value; object.key = NULL; object.value = NULL; return value; }
 void hle_signal_system_event(void *g) { (void)g; }
+int hle_signal_bound_system_event(void *g) { (void)g; return 1; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
+void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }   // hle_svc.c: no guest address space in the unit test, so the big-stack take-overs (Start / Stop / CloseAudioOut, hle_bigstack.c) run on the calling host stack
 void dm_host_helper_qos(qos_class_t q) { (void)q; }
@@ -293,6 +299,25 @@ static void blocked_start(void *out) {
         au_render(a, NULL, NULL, 0, callback_frames, &bl);
     assert(h_au_Released(out) == &next);
 
+    // Flushing a live AudioUnit drops staged and pending PCM without stopping the unit or handing back to the silent sink.
+    static int16_t flush_pcm[2][callback_frames * 2 * 2], after_pcm[callback_frames * 2];
+    for (unsigned i = 0; i < callback_frames * 4; i++) { flush_pcm[0][i] = 2222; flush_pcm[1][i] = 3333; }
+    for (unsigned i = 0; i < callback_frames * 2; i++) after_pcm[i] = 4444;
+    aout_buf fb0 = {.ptr = flush_pcm[0], .cap = sizeof flush_pcm[0], .size = sizeof flush_pcm[0]};
+    aout_buf fb1 = {.ptr = flush_pcm[1], .cap = sizeof flush_pcm[1], .size = sizeof flush_pcm[1]};
+    aout_buf after = {.ptr = after_pcm, .cap = sizeof after_pcm, .size = sizeof after_pcm};
+    assert(h_au_Append(out, &fb0) && h_au_Append(out, &fb1));
+    au_render(a, NULL, NULL, 0, callback_frames, &bl);   // plays first half of fb0 and stages its tail
+    assert(samples[0] == 2222 && h_au_Flush(out));
+    assert(a->backend == BK_AU && a->start_phase == AU_IDLE && !signaled(device_stopped, 0));
+    assert(h_au_Released(out) == &fb0 && h_au_Released(out) == &fb1 && !h_au_Released(out));
+    memset(samples, 0x5a, sizeof samples);
+    au_render(a, NULL, NULL, 0, callback_frames, &bl);
+    assert(!samples[0] && !samples[1]);   // staged tail was dropped
+    assert(h_au_Append(out, &after));
+    au_render(a, NULL, NULL, 0, callback_frames, &bl);
+    assert(samples[0] == 4444 && samples[1] == 4444 && h_au_Released(out) == &after);
+
     dm_audio_suspend(1);
     assert(signaled(device_stopped, 1));
     dm_audio_suspend(0);
@@ -305,8 +330,8 @@ static void blocked_start(void *out) {
     au_watchdog_output(a, deadline - 1, tick);
     assert(!signaled(device_stopped, 0));
     au_watchdog_output(a, deadline, 1);
-    assert(signaled(device_stopped, 0));
     pthread_mutex_unlock(&g_aos_lock);
+    assert(signaled(device_stopped, 1));
     assert(h_au_Append(out, &b));
     until = now_ns() + NSEC_PER_SEC;
     while (!(released = h_au_Released(out)) && now_ns() < until) usleep(1000);
@@ -317,12 +342,11 @@ static void blocked_start(void *out) {
     dispatch_semaphore_signal(start_allowed);
     watchdog_retry(a);
     assert(signaled(start_entered, 4));
-    // Reset while the retry blocks. The old unit stays alive until Start returns, then its replacement starts.
+    // Reset while the retry blocks. The old unit stays alive until Start and its cancel Stop return, then its replacement starts.
     start_result = noErr;
     dm_audio_reset(); assert(unit.disposals == 0);
     dispatch_semaphore_signal(start_allowed);
     assert(signaled(device_stopped, 1));
-    watchdog_retry(a);
     assert(signaled(start_entered, 2));
     assert(unit.disposals == 1);
     // Close returns while the driver still blocks Start: it unregisters the output and leaves the unit to the start's worker,
@@ -341,6 +365,100 @@ static void blocked_start(void *out) {
     dispatch_release(guest_closed);
     dispatch_release(device_stopped);
     dispatch_release(guest_returned);
+    dispatch_release(start_allowed);
+    dispatch_release(start_entered);
+}
+
+// A blocked AudioOutputUnitStop on a stalled device must not hold g_aos_lock or delay the silent sink:
+// buffers keep releasing on the silent sink while Stop blocks, late device callbacks stay silenced,
+// and Reset / Close hand disposal off to the stop worker.
+static void blocked_stop(void) {
+    const uint64_t tick = WD_TICK_MS * 1000000ull;
+    enum { callback_frames = RATE / 100 };
+    uint32_t out[16] = {0}; uint8_t prm[16]; h_au_InitParam(prm);
+    unit.device = 1; unit.rate = 48000; unit.range = (AudioValueRange){15, 4096}; unit.frames = 512;
+    assert(h_au_OpenDef0(out, prm) == RES_OK);
+    aout *a = ao(out);
+    start_entered = dispatch_semaphore_create(0);
+    start_allowed = dispatch_semaphore_create(0);
+    stop_entered = dispatch_semaphore_create(0);
+    stop_allowed = dispatch_semaphore_create(0);
+    device_stopped = dispatch_semaphore_create(0);
+    guest_closed = dispatch_semaphore_create(0);
+    device_disposed = dispatch_semaphore_create(0);
+
+    // Bring the output onto BK_AU.
+    assert(h_au_Start(out) == RES_OK);
+    assert(signaled(start_entered, 2));
+    dispatch_semaphore_signal(start_allowed);
+    wait_for_phase(a, AU_WAIT_CALLBACK);
+    int16_t samples[callback_frames * 2] = {-1, -1};
+    AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, sizeof samples, samples}}};
+    au_render(a, NULL, NULL, 0, callback_frames, &bl);
+    pthread_mutex_lock(&g_aos_lock);
+    au_watchdog_output(a, a->wd_t + tick, tick);
+    assert(a->backend == BK_AU && a->start_phase == AU_IDLE);
+
+    // Stall the device while AudioOutputUnitStop blocks: watchdog returns immediately with null_sink running.
+    uint64_t stalled_at = a->wd_t + (WD_STALL_MS + 1) * 1000000ull;
+    au_watchdog_output(a, stalled_at, tick);
+    assert(a->backend == BK_NULL && a->start_phase == AU_STOPPING && a->stalled && a->retry_at > stalled_at);
+    pthread_mutex_unlock(&g_aos_lock);
+    assert(signaled(stop_entered, 2));
+
+    // Appended PCM releases promptly on the silent sink even though AudioOutputUnitStop is still blocked.
+    static int16_t pcm[callback_frames * 2];
+    for (unsigned i = 0; i < sizeof pcm / sizeof *pcm; i++) pcm[i] = 4321;
+    aout_buf b = {.ptr = pcm, .cap = sizeof pcm, .size = sizeof pcm};
+    assert(h_au_Append(out, &b));
+    uint64_t until = now_ns() + NSEC_PER_SEC;
+    aout_buf *released;
+    while (!(released = h_au_Released(out)) && now_ns() < until) usleep(1000);
+    assert(released == &b);
+
+    // A late device callback arriving while Stop is blocked outputs silence and never touches the queue.
+    static int16_t pcm2[RATE * 2];
+    for (unsigned i = 0; i < sizeof pcm2 / sizeof *pcm2; i++) pcm2[i] = 4321;
+    aout_buf b2 = {.ptr = pcm2, .cap = sizeof pcm2, .size = sizeof pcm2};
+    assert(h_au_Append(out, &b2));
+    samples[0] = samples[1] = -1;
+    au_render(a, NULL, NULL, 0, callback_frames, &bl);
+    assert(!samples[0] && !samples[1]);
+
+    // Reset while Stop blocks defers unit replacement until Stop finishes, then restarts.
+    unsigned disp_before = unit.disposals;
+    dm_audio_reset();
+    assert(unit.disposals == disp_before);
+    dispatch_semaphore_signal(stop_allowed);
+    assert(signaled(device_stopped, 2));
+    assert(signaled(device_disposed, 2));
+    assert(signaled(start_entered, 2));
+    assert(unit.disposals == disp_before + 1);
+
+    // Bring it back to BK_AU, stall again, and Close while Stop is blocked: Close returns at once and the stop worker frees.
+    dispatch_semaphore_signal(start_allowed);
+    wait_for_phase(a, AU_WAIT_CALLBACK);
+    au_render(a, NULL, NULL, 0, callback_frames, &bl);
+    pthread_mutex_lock(&g_aos_lock);
+    au_watchdog_output(a, a->wd_t + tick, tick);
+    assert(a->backend == BK_AU);
+    au_watchdog_output(a, a->wd_t + (WD_STALL_MS + 1) * 1000000ull, tick);
+    pthread_mutex_unlock(&g_aos_lock);
+    assert(signaled(stop_entered, 2));
+
+    pthread_t guest;
+    assert(!pthread_create(&guest, NULL, guest_close, out));
+    assert(signaled(guest_closed, 2));
+    pthread_join(guest, NULL);
+    assert(!object.key && unit.disposals == disp_before + 1);
+    dispatch_semaphore_signal(stop_allowed);
+    assert(signaled(device_stopped, 2) && signaled(device_disposed, 2) && unit.disposals == disp_before + 2);
+
+    dispatch_release(device_disposed); device_disposed = NULL;
+    dispatch_release(guest_closed);
+    dispatch_release(device_stopped);
+    dispatch_release(stop_allowed); stop_allowed = NULL;
+    dispatch_release(stop_entered); stop_entered = NULL;
     dispatch_release(start_allowed);
     dispatch_release(start_entered);
 }
@@ -469,7 +587,7 @@ static void test_same_channel_route(void) {
     deadline = a.route_until;
     a.wd_t = deadline - WD_ROUTE_SETTLE_MS * 1000000ull;
     au_watchdog_output(&a, deadline, WD_TICK_MS * 1000000ull);
-    assert(a.backend == BK_NULL && a.start_phase == AU_STARTING && !a.route_until && !a.retry_at);
+    assert(a.backend == BK_NULL && (a.start_phase == AU_STOPPING || a.start_phase == AU_STARTING) && !a.route_until && !a.retry_at);
     pthread_mutex_unlock(&g_aos_lock);
     assert(signaled(device_stopped, 3) && signaled(start_entered, 3));
 
@@ -482,7 +600,7 @@ static void test_same_channel_route(void) {
     assert(a.route_until);
     uint64_t stalled_at = a.wd_t + (WD_STALL_MS + 1) * 1000000ull;
     au_watchdog_output(&a, stalled_at > a.route_until ? stalled_at : a.route_until, WD_TICK_MS * 1000000ull);
-    assert(a.start_phase == AU_STARTING && !a.route_until && !a.retry_at);
+    assert((a.start_phase == AU_STOPPING || a.start_phase == AU_STARTING) && !a.route_until && !a.retry_at);
     pthread_mutex_unlock(&g_aos_lock);
     assert(signaled(device_stopped, 3) && signaled(start_entered, 3));
     start_result = kAudioUnitErr_FailedInitialization;
@@ -564,7 +682,36 @@ static void test_sink_route(void) {
             for (int j = 0; j < 6; j++)
                 assert(got[(blk * 257 + i) * 6 + j] == 1000 * j + i);
 }
+static void test_focus_pause(void) {
+    setenv("DM_AUDIO", "0", 1);
+    uint32_t out[16] = {0}; uint8_t prm[16]; h_au_InitParam(prm);
+    assert(h_au_OpenDef0(out, prm) == RES_OK);
+    int16_t pcm[240 * 2] = {0};
+    aout_buf buffer = {.ptr = pcm, .cap = sizeof pcm, .size = sizeof pcm};
+    dm_audio_pause(1);
+    assert(h_au_Start(out) == RES_OK && h_au_Append(out, &buffer));
+    dm_audio_suspend(1);
+    dm_audio_suspend(0);
+    assert(ao(out)->backend == BK_NONE && !h_au_Released(out));
+
+    // Flushing while paused returns queued buffers without restarting the silent sink.
+    assert(h_au_Flush(out));
+    assert(ao(out)->backend == BK_NONE && h_au_Released(out) == &buffer);
+    assert(h_au_Append(out, &buffer));
+    assert(ao(out)->backend == BK_NONE && !h_au_Released(out));
+
+    dm_audio_pause(0);
+    aout_buf *released;
+    uint64_t until = now_ns() + NSEC_PER_SEC;
+    while (!(released = h_au_Released(out)) && now_ns() < until) usleep(1000);
+    assert(released == &buffer);
+    dm_audio_pause(1);
+    assert(ao(out)->backend == BK_NONE);
+    h_au_Close(out);
+    dm_audio_pause(0);
+}
 int main(void) {
+    test_focus_pause();
     setenv("DM_AUDIO", "1", 1); unsetenv("DM_DBG_AU_FRAMES");
     test_route_without_output();
     test_same_channel_route();
@@ -658,11 +805,17 @@ int main(void) {
     assert(h_au_OpenDef0(outr, prm6) == RES_OK);
     aout *rt = ao(outr);
     assert(rt->dev_ch == 6 && unit.format_ch == 6 && unit.layout_tag == kAudioChannelLayoutTag_MPEG_5_1_A && unit.disposals == 4);
+    // Open queues a route check. Keep each mock route change and its notification together so a pending check
+    // cannot replace the unit and remove its listeners between them. The notification queues work, so wait outside the lock.
+    pthread_mutex_lock(&g_aos_lock);
     unit.route_ch = 2; unit.layout_tag = 0;
     changed(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0);
+    pthread_mutex_unlock(&g_aos_lock);
     assert(wait_dev_ch(rt, 2) && unit.format_ch == 2 && unit.layout_tag == 0 && unit.disposals == 5);
+    pthread_mutex_lock(&g_aos_lock);
     unit.route_ch = 6; unit.device = 7;   // disposal cleared the unit's device; the new unit is on the default output again
     changed(kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0);
+    pthread_mutex_unlock(&g_aos_lock);
     assert(wait_dev_ch(rt, 6) && unit.format_ch == 6 && unit.layout_tag == kAudioChannelLayoutTag_MPEG_5_1_A && unit.disposals == 6);
     // A notification that leaves the route's count alone keeps the unit (the queued check, then the same check run here)
     changed(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0);
@@ -708,8 +861,9 @@ int main(void) {
     aout failed = {.ch = 2};
     assert(au_create(&failed, 2) == kAudioUnitErr_FailedInitialization && !failed.au && unit.disposals == 13);
     unit.init_error = 0; test_sink_route();
+    blocked_stop();
     test_route_layouts();
-    puts("audio device: buffer configuration, blocked start, callback handoff, retry and lifecycle passed");
+    puts("audio device: buffer configuration, blocked start/stop, callback handoff, retry and lifecycle passed");
     return 0;
 }
 

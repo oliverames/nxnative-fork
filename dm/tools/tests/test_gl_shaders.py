@@ -2,6 +2,7 @@
 name; Mega Man Legacy Collection's `};` after a function), a named uniform block's table row, only the samplers the MSL reads, .glsl files, and main's '#version' strings that are only a prefix. The shaders here are written for the test, in the form DOOM 3's renderer makes them."""
 from pathlib import Path
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -28,7 +29,36 @@ FRAG = PREFIX + ('uniform vec4 _fa_[1];\nuniform sampler2D samp0;\n'
                  'void main() {\n\tgl_FragColor = tex2D ( samp0 , vofi_TexCoord0 . xy + gl_FragCoord . xy ) * gl_Color * _fa_[0] ;\n\tgl_FragDepth = 0.5 ;\n}\n')
 
 
+class GameMakerShaders(unittest.TestCase):
+    def test_switch_shader_sources_and_bounds(self):
+        vert, frag = VERT.encode(), FRAG.encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'RomFS'
+            root.mkdir()
+            game = root / 'game.win'
+            (root / 'options.ini').write_text('[LLVM-Switch]\n')
+            # Empty GEN8, then the SHDR offset table and fixed fields, then STRG with two sources.
+            shdr = struct.pack('<6I', 1, 32, 0, 0x80000001, 60, 65 + len(vert))
+            strings = struct.pack('<I', len(vert)) + vert + b'\0' + struct.pack('<I', len(frag)) + frag + b'\0'
+            body = (b'GEN8\0\0\0\0SHDR' + struct.pack('<I', len(shdr)) + shdr
+                    + b'STRG' + struct.pack('<I', len(strings)) + strings)
+            game.write_bytes(b'FORM' + struct.pack('<I', len(body)) + body)
+            expected = [(vert, 'vert', '/game.win:SHDR#0'), (frag, 'frag', '/game.win:SHDR#0')]
+            self.assertEqual(list(gl_shaders.sources([str(root)])), expected)
+            image = root.with_suffix('.img')
+            romfs_image.pack(root, image)
+            self.assertEqual(list(gl_shaders.sources([str(image)])), expected)
+            game.write_bytes(game.read_bytes()[:-1])
+            self.assertEqual(list(gl_shaders.gamemaker_sources(game)), [])
+
+
 class Fixups(unittest.TestCase):
+    def test_rect_precision_only_removed_when_unused_in_es(self):
+        default = 'precision highp sampler2DRect;\n'
+        es = '#version 320 es\n' + default
+        for src in (es + 'uniform sampler2DRect image;\n', '#version 450\n' + default):
+            self.assertEqual(gl_shaders.fixups(src, 'frag'), src)
+
     def test_builtins_declared_as_varyings(self):
         v = gl_shaders.fixups(VERT, 'vert')
         self.assertNotIn('out vec4 gl_Position;', v)
@@ -75,6 +105,51 @@ class Fixups(unittest.TestCase):
                              'uniform float kept;\n#line 42\n'
                              'void main()\n{\n\tfor (;;) break;\n\tif (gl_FragCoord.x < 0.0) discard;;\n}\n'))
         self.assertEqual(gl_shaders.empty_declarations(g), g)
+
+    def test_legacy_version_preprocess_and_shadow_lowering(self):
+        # Preprocessing under the original #version keeps __VERSION__ == 110 so #if (__VERSION__ >= 130)
+        # stays on the plain-uniform branch; macro-redefined gl_FragColor does not inject a dead gm_FragColor;
+        # legacy shadow2D/shadow2DProj calls lower to vec4(vec3(texture*(...)), 1.0).
+        vert = (b'#version 110\n'
+                b'#if (__VERSION__ >= 130)\n'
+                b'  layout(std140) uniform b_Transform { mat4 u_m4Proj; };\n'
+                b'#else\n'
+                b'  uniform mat4 u_m4Proj;\n'
+                b'#endif\n'
+                b'attribute vec4 a_pos;\n'
+                b'varying vec4 v_uv;\n'
+                b'void main() { v_uv = a_pos; gl_Position = u_m4Proj * a_pos; }\n')
+        frag = (b'#version 110\n'
+                b'#if (__VERSION__ >= 130)\n'
+                b'  out vec4 o_out[1];\n'
+                b'  #define gl_FragColor (o_out[0])\n'
+                b'#endif\n'
+                b'uniform sampler2DShadow u_shadow;\n'
+                b'varying vec4 v_uv;\n'
+                b'void main() { gl_FragColor = shadow2DProj(u_shadow, v_uv) * shadow2D(u_shadow, v_uv.xyz); }\n')
+        frag_macro = (b'#version 150\n'
+                      b'out vec4 o_out[1];\n'
+                      b'#define gl_FragColor (o_out[0])\n'
+                      b'void main() { gl_FragColor = vec4(1.0); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            vr = gl_shaders.translate(vert, 'vert', 'aaaa1111bbbb2222', td)
+            self.assertIsNotNone(vr)
+            msl_v, fields_v = vr
+            self.assertTrue(any(f.startswith('u:u_m4Proj=') for f in fields_v), fields_v)
+            self.assertFalse(any('b_Transform' in f for f in fields_v), fields_v)
+            self.assertTrue(Path(msl_v).exists())
+
+            fr = gl_shaders.translate(frag, 'frag', 'cccc3333dddd4444', td)
+            self.assertIsNotNone(fr)
+            msl_f, fields_f = fr
+            self.assertTrue(any(f.startswith('t:u_shadow=') for f in fields_f), fields_f)
+            self.assertIn('[[color(0)]]', Path(msl_f).read_text())
+
+            fm = gl_shaders.translate(frag_macro, 'frag', 'eeee5555ffff6666', td)
+            self.assertIsNotNone(fm)
+            msl_text = Path(fm[0]).read_text()
+            self.assertIn('o_out_0', msl_text)
+            self.assertNotIn('gm_FragColor', msl_text)
 
     def test_named_block_members(self):   # Mark of the Ninja: Remastered finds cbuffer_wvp by its member mtxPVW (glGetActiveUniform, glGetActiveUniformsiv)
         refl = {'types': {'_S': {'name': 'S', 'members': [{'name': 'a', 'type': 'float', 'offset': 0}, {'name': 'm', 'type': 'mat2', 'offset': 16, 'matrix_stride': 8, 'row_major': True}]}}}
@@ -162,15 +237,94 @@ class Sources(unittest.TestCase):
                 got2 = pg.build_sources(root / 'ExeFS', str(root / 'RomFS'), ['main'])
                 self.assertFalse(got2['gl_capture'][0])
 
+    def test_sources_normalize_windows_separators(self):
+        vert = b'#version 320 es\nvoid main() {}\n'
+        frag = b'precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n'
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'sub').mkdir()
+            (root / 'sub/a.vert').write_bytes(vert)
+            (root / 'sub/b.glsl').write_bytes(frag)
+            (root / 'pair').mkdir()
+            (root / 'pair/v.vs').write_bytes(vert)
+            (root / 'pair/f.fs').write_bytes(frag)
+            (root / 'gm').mkdir()
+            (root / 'gm/options.ini').write_text('[LLVM-Switch]\n')
+            shdr = struct.pack('<6I', 1, 32, 0, 0x80000001, 60, 65 + len(vert))
+            strings = struct.pack('<I', len(vert)) + vert + b'\0' + struct.pack('<I', len(frag)) + frag + b'\0'
+            body = b'GEN8\0\0\0\0SHDR' + struct.pack('<I', len(shdr)) + shdr + b'STRG' + struct.pack('<I', len(strings)) + strings
+            (root / 'gm/game.win').write_bytes(b'FORM' + struct.pack('<I', len(body)) + body)
+            (root / 'arc').mkdir()
+            start = 0x14 + 8 + 0x40 + 12
+            mvgl_bytes = (struct.pack('<4sHHIII', b'MDB1', 1, 1, 1, start, start + len(vert))
+                          + struct.pack('<4H', 0, 0, 0, 0)
+                          + b'shad' + b'mat_vp'.ljust(0x3c, b'\0')
+                          + struct.pack('<III', 0, len(vert), len(vert)) + vert)
+            (root / 'arc/pack.mvgl').write_bytes(mvgl_bytes)
+
+            real_os = gl_shaders.os
+            class _WinPath:
+                @staticmethod
+                def relpath(p, start_dir): return real_os.path.relpath(p, start_dir).replace('/', '\\')
+                def __getattr__(self, name): return getattr(real_os.path, name)
+            class _WinOS:
+                sep = '\\'
+                path = _WinPath()
+                def __getattr__(self, name): return getattr(real_os, name)
+
+            with mock.patch.object(gl_shaders, 'os', _WinOS()):
+                got = sorted((where, stage) for _, stage, where in gl_shaders.sources([str(root)]))
+            self.assertEqual(got, [
+                ('/arc/pack.mvgl:mat_vp.shad', 'vert'),
+                ('/gm/game.win:SHDR#0', 'frag'),
+                ('/gm/game.win:SHDR#0', 'vert'),
+                ('/pair/f.fs', 'frag'),
+                ('/pair/v.vs', 'vert'),
+                ('/sub/a.vert', 'vert'),
+                ('/sub/b.glsl', None),
+            ])
+
 
 @unittest.skipUnless(shutil.which('glslangValidator'), 'glslangValidator is not installed')
 class Translate(unittest.TestCase):
+    def test_es_unused_rectangle_sampler_precision(self):
+        src = (b'#version 320 es\nprecision highp float;\n#define RECT sampler2DRect\n'
+               b'precision highp RECT; precision mediump sampler2D;\n'
+               b'uniform sampler2D tex;\nout vec4 c;\nvoid main() { c = texture(tex, vec2(0.5)); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', 'a' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            self.assertIn('t:tex=0:1:sampler2D', result[1])
+
+    def test_struct_array_locations_and_scalar_bool_mix(self):
+        src = (b'#version 320 es\nprecision highp float;\n'
+               b'struct Light { vec4 color; bool enabled; float unused; }; uniform Light lights[2];\n'
+               b'out vec4 color; void main() { color = mix(mix(lights[0].color, lights[1].color, 0.5),'
+               b' vec4(1.0), lights[1].enabled); }')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', '7' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            rows = result[1]
+            self.assertIn('u:lights[0].color=0:vec4:0:0', rows)
+            self.assertIn('u:lights[1].color=32:vec4:0:0', rows)
+            self.assertIn('u:lights[1].enabled=48:bool:0:0', rows)
+            self.assertFalse(any('unused' in row for row in rows))
+
     def test_es300_preprocesses_before_promoting_for_spirv(self):
         src = (b'#version 300 es\n#if __VERSION__ != 300\n#error expected ES 3.00\n#endif\n'
                b'precision mediump float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n')
         with tempfile.TemporaryDirectory() as tmp:
             result = gl_shaders.translate(src, 'frag', '3' * 16, tmp)
             self.assertIsInstance(result, tuple, result)
+
+    def test_es300_nvidia_legacy_output_and_float_literal_swizzle(self):
+        src = (b'#version 300 es\nprecision mediump float;\n#define WRITE gl_FragColor\n'
+               b'vec4 color() { return 0.25.rrrr + vec4(0.5.xx, 0.0.r, 0.5); }\n'
+               b'void main() { WRITE = color(); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', '4' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            self.assertIn('[[color(0)]]', Path(result[0]).read_text())
 
     def test_sampler_buffer_uses_metal_texture_buffer(self):
         src = (b'#version 330\nuniform samplerBuffer lookup;\n'
@@ -244,6 +398,20 @@ class Translate(unittest.TestCase):
             r = gl_shaders.translate(src, 'frag', 'a' * 16, tmp)
             self.assertIsInstance(r, tuple, r)
             self.assertEqual([x for x in r[1] if x.startswith('t:')], ['t:T0=0:1:sampler2D'])
+
+    def test_uniform_block_rows_keep_only_explicit_gl_bindings(self):
+        src = b'''#version 450 core
+#define BLOCK_POINT (3 + 2)
+layout(std140) layout(binding = BLOCK_POINT) uniform ExplicitBlock { vec4 a; };
+layout(std140) uniform ImplicitBlock { vec4 b; };
+void main() { gl_Position = a + b; }
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'vert', 'b' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            rows = [row for row in result[1] if row.startswith('n:')]
+            self.assertEqual({row.split('=')[0]: row.split(':', 2)[2] for row in rows},
+                             {'n:ExplicitBlock': '16:5', 'n:ImplicitBlock': '16'})
 
     def test_default_uniforms_expose_only_active_members_at_their_original_offsets(self):
         src = b'''#version 320 es
@@ -469,6 +637,55 @@ void main() {
         self.assertIn('dm_var_texelFetchOffset(tex, p, 2, o)', fetch)
         self.assertIn('texelFetch(s, p + ivec3(o, 0), l)', fetch)
 
+    def test_user_function_builtin_and_metal_clashes(self):
+        # Desktop GLSL 1.20 shaders (30XX) define helpers named after newer GLSL built-ins (`trunc`) and Metal sampling types (`bias`).
+        src = (b'#version 120\n'
+               b'varying vec2 uv;\n'
+               b'float trunc(float x) { return x < 0.0 ? -floor(abs(x)) : floor(x); }\n'
+               b'float bias(float t, float b) { return t / (((1.0 / b - 2.0) * (1.0 - t)) + 1.0); }\n'
+               b'void main() { float v = bias(fract(uv.x), 0.5) + trunc(uv.y); gl_FragColor = vec4(v); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'frag', '0236' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+            msl = Path(r[0]).read_text()
+            self.assertIn('dm_trunc', msl)
+            self.assertIn('dm_bias', msl)
+        # Variables named `bias` and built-in `trunc` in modern GLSL stay untouched.
+        var_src = '#version 330\nvoid main() { float bias = 1.0; float y = trunc(bias); }\n'
+        self.assertEqual(gl_shaders.fixups(var_src, 'frag'), var_src)
+        # Collision-free naming when `dm_bias` already exists.
+        clash = 'float dm_bias = 0.0;\nfloat bias(float x) { return x; }\nvoid main() { float y = bias(dm_bias); }\n'
+        fixed = gl_shaders.fixups(clash, 'frag')
+        self.assertIn('float dm_bias_1(float x)', fixed)
+        self.assertIn('dm_bias_1(dm_bias)', fixed)
+
+    def test_es100_matrix_and_selection_helpers(self):
+        src = b"""#version 100
+attribute vec2 pos;
+uniform mat4 m;
+highp mat4 transpose(highp mat4 x) { return x * 2.0; }
+vec2 select(vec2 a, vec2 b, bvec2 mask) { return mask.x ? a : b; }
+void main() { gl_Position = transpose(m) * vec4(select(pos, -pos, lessThan(pos, vec2(0.0))), 0.0, 1.0); }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'vert', '0237' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+            msl = Path(r[0]).read_text()
+            self.assertIn('dm_transpose', msl)
+            self.assertIn('dm_select', msl)
+
+    def test_es100_extension_lod(self):
+        src = b"""#version 100
+#extension GL_EXT_shader_texture_lod : enable
+precision highp float;
+uniform sampler2D tex;
+uniform samplerCube sky;
+void main() { gl_FragColor = texture2DLodEXT(tex, vec2(0.5), 1.0) + textureCubeLodEXT(sky, vec3(1.0), 2.0); }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'frag', '0238' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+
     def test_variable_texel_offsets_more_forms(self):
         head = '#version 320 es\nprecision highp float;\nprecision highp int;\nuniform ivec2 step_;\nin vec2 uv;\nout vec4 color;\n'
         cases = [  # (declarations, the expression; it must compile)
@@ -502,16 +719,16 @@ void main() {
         with tempfile.TemporaryDirectory() as tmp:
             r = gl_shaders.translate(vert_src, 'vert', gl_shaders.hashlib.sha256(vert_src).hexdigest()[:16], tmp)
             self.assertIsInstance(r, tuple, r)
-        # Desktop GLSL: non-constant `const` locals, plus 1D, 1DArray, 2DRect (3-arg fetch), and shadow/projective desktop samplers
-        desktop_src = (b'#version 450 core\nuniform sampler1D s1;\nuniform sampler1DArray s1a;\nuniform sampler2DRect sr;\n'
-                       b'uniform sampler1DShadow s1s;\nuniform sampler1DArrayShadow s1as;\nuniform sampler2DRectShadow srs;\n'
+        # Desktop GLSL: non-constant `const` locals, plus 1D, 1DArray, shadow and projective overloads.
+        desktop_src = (b'#version 450 core\nuniform sampler1D s1;\nuniform sampler1DArray s1a;\nuniform sampler2D s2;\n'
+                       b'uniform sampler1DShadow s1s;\nuniform sampler1DArrayShadow s1as;\n'
                        b'uniform ivec2 step_;\nin vec4 uv;\nout vec4 color;\n'
                        b'void main() {\n'
                        b'    const ivec2 o = step_ * 2;\n'
                        b'    color = textureLodOffset(s1, uv.x, 0.0, o.x) + textureOffset(s1a, uv.xy, o.x)\n'
-                       b'          + textureOffset(sr, uv.xy, o) + texelFetchOffset(sr, ivec2(uv.xy), o)\n'
-                       b'          + textureProjOffset(s1, uv.xy, o.x) + textureProjOffset(sr, uv.xyz, o)\n'
-                       b'          + vec4(textureOffset(s1s, uv.xyz, o.x) + textureLodOffset(s1as, uv.xyz, 0.0, o.x) + textureProjOffset(srs, uv, o));\n'
+                       b'          + textureOffset(s2, uv.xy, o) + texelFetchOffset(s2, ivec2(uv.xy), 0, o)\n'
+                       b'          + textureProjOffset(s1, uv.xy, o.x) + textureProjOffset(s2, uv.xyz, o)\n'
+                       b'          + vec4(textureOffset(s1s, uv.xyz, o.x) + textureLodOffset(s1as, uv.xyz, 0.0, o.x));\n'
                        b'}\n')
         with tempfile.TemporaryDirectory() as tmp:
             r = gl_shaders.translate(desktop_src, 'frag', gl_shaders.hashlib.sha256(desktop_src).hexdigest()[:16], tmp)
@@ -529,16 +746,222 @@ class MainStrings(unittest.TestCase):
         self.assertIsNotNone(gl_shaders.GL_ENTRY.search(VERT.encode()))
 
 
+class JobScheduling(unittest.TestCase):
+    def _run_main(self, roots, out):
+        import io, threading
+        from unittest import mock
+        calls = []
+        active = set()
+        overlap = []
+        mu = threading.Lock()
+        real_translate = gl_shaders.translate
+        def tracked_translate(src, stage, key, tmp):
+            tag = (key, stage)
+            with mu:
+                if tag in active: overlap.append(tag)
+                active.add(tag)
+                calls.append(tag)
+            try:
+                return real_translate(src, stage, key, tmp)
+            finally:
+                with mu:
+                    active.discard(tag)
+        def fake_metallib(msls, out_dir, sdk, extra):
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            lib = Path(out_dir) / 'gl_shaders.metallib'
+            lib.write_bytes(b'MTLB')
+            return str(lib)
+        buf = io.StringIO()
+        argv = ['gl_shaders.py', *[str(r) for r in roots], str(out)]
+        with mock.patch.object(sys, 'argv', argv), \
+             mock.patch.object(gl_shaders, 'translate', side_effect=tracked_translate), \
+             mock.patch.object(gl_shaders, 'metallib', side_effect=fake_metallib), \
+             mock.patch.object(sys, 'stdout', buf):
+            gl_shaders.main()
+        tsv = (Path(out) / 'gl/gl_shaders.tsv').read_text().splitlines()
+        rows = [line.split('\t') for line in tsv if line and not line.startswith('#')]
+        return calls, overlap, rows, buf.getvalue()
+
+    def test_twelve_vertex_sources_vert_glsl_and_both_deduplicate_without_overlap(self):
+        verts = [
+            f'#version 320 es\nlayout(location = 0) in vec4 pos;\nvoid main() {{ gl_Position = pos + vec4({i}.0, 0.0, 0.0, 0.0); }}\n'.encode()
+            for i in range(12)
+        ]
+        keys = {gl_shaders.hashlib.sha256(s).hexdigest()[:16] for s in verts}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d_vert, d_glsl, d_both = root / 'v', root / 'g', root / 'b'
+            for d in (d_vert, d_glsl, d_both): d.mkdir()
+            for i, s in enumerate(verts):
+                (d_vert / f's{i:02d}.vert').write_bytes(s)
+                (d_glsl / f's{i:02d}.glsl').write_bytes(s)
+                (d_both / f's{i:02d}.vert').write_bytes(s)
+                (d_both / f's{i:02d}.glsl').write_bytes(s)
+
+            results = {}
+            for label, roots, expect_stages in (
+                ('vert', [d_vert], {'vert'}),
+                ('glsl', [d_glsl], {'vert', 'frag'}),
+                ('both', [d_both], {'vert', 'frag'}),
+                ('vert+glsl', [d_vert, d_glsl], {'vert', 'frag'}),
+                ('glsl+vert', [d_glsl, d_vert], {'vert', 'frag'}),
+            ):
+                calls, overlap, rows, out = self._run_main(roots, root / f'out_{label}')
+                self.assertEqual(overlap, [], label)
+                self.assertEqual(len(calls), len(set(calls)), label)
+                self.assertEqual(set(calls), {(k, st) for k in keys for st in expect_stages}, label)
+                self.assertEqual(len(rows), 12, label)
+                self.assertTrue(all(r[1] == 'vert' for r in rows), label)
+                self.assertNotIn('failed', out, label)
+                results[label] = [(r[0], r[1], r[2]) for r in rows]
+                if label == 'vert+glsl':
+                    self.assertTrue(all(r[3].endswith('.vert') for r in rows))
+                elif label == 'glsl+vert':
+                    self.assertTrue(all(r[3].endswith('.glsl') for r in rows))
+            self.assertEqual(results['vert'], results['glsl'])
+            self.assertEqual(results['vert'], results['both'])
+            self.assertEqual(results['vert'], results['vert+glsl'])
+            self.assertEqual(results['vert'], results['glsl+vert'])
+
+    def test_both_stage_source_and_untranslated_source_reporting(self):
+        both_src = b'#version 320 es\nvoid main() {}\n'
+        both_key = gl_shaders.hashlib.sha256(both_src).hexdigest()[:16]
+        bad_src = b'#version 320 es\nvoid main() { nope(); }\n'
+        bad_key = gl_shaders.hashlib.sha256(bad_src).hexdigest()[:16]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d1, d2 = root / 'r1', root / 'r2'
+            d1.mkdir(); d2.mkdir()
+            (d1 / 'neutral.vert').write_bytes(both_src)
+            (d2 / 'neutral.glsl').write_bytes(both_src)
+            (d2 / 'broken.glsl').write_bytes(bad_src)
+            calls, overlap, rows, out = self._run_main([d1, d2], root / 'out')
+            self.assertEqual(overlap, [])
+            self.assertEqual(len(calls), len(set(calls)))
+            self.assertEqual(set(calls), {(both_key, 'vert'), (both_key, 'frag'), (bad_key, 'vert'), (bad_key, 'frag')})
+            by_stage = {r[1]: r for r in rows if r[0] == both_key}
+            self.assertEqual(set(by_stage), {'vert', 'frag'})
+            self.assertEqual(by_stage['vert'][3], '/neutral.vert')
+            self.assertEqual(by_stage['frag'][3], '/neutral.glsl')
+            self.assertIn(f'[RED] /broken.glsl ({bad_key}) does not translate:', out)
+            self.assertIn('; 1 failed', out)
+
+    def test_regress_one_hook_sees_no_false_failure_on_overlapping_sources(self):
+        from unittest import mock
+        vert_src = b'#version 320 es\nlayout(location = 0) in vec4 pos;\nvoid main() { gl_Position = pos; }\n'
+        key = gl_shaders.hashlib.sha256(vert_src).hexdigest()[:16]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); src = root / 'src'; src.mkdir()
+            (src / 'a.vert').write_bytes(vert_src)
+            (src / 'a.glsl').write_bytes(vert_src)
+            orig_one = gl_shaders.one
+            recorded = {}
+            def hook_one(item, tmp):
+                rows = orig_one(item, tmp)
+                for k, stage, fields, path, where in rows:
+                    recorded[k + '_' + (stage or item[1] or 'unknown')] = 'ok' if stage else 'translation failed'
+                return rows
+            with mock.patch.object(gl_shaders, 'one', side_effect=hook_one):
+                calls, overlap, rows, _ = self._run_main([src], root / 'out')
+            self.assertEqual(overlap, [])
+            self.assertEqual(len(calls), len(set(calls)))
+            self.assertEqual(recorded, {f'{key}_vert': 'ok'})
+
+    def test_precise_normalize_and_mac_relaxed_math(self):
+        import io
+        frag = (b'#version 320 es\nprecision highp float;\nin vec3 v;\nout vec4 c;\n'
+                b'void main() { c = vec4(normalize(v), max(0.0, v.x)); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / 's'; src.mkdir()
+            (src / 'n.frag').write_bytes(frag)
+            res = gl_shaders.translate(frag, 'frag', '0000000000000001', str(root))
+            self.assertIsInstance(res, tuple, res)
+            msl = Path(res[0]).read_text()
+            self.assertIn('precise::normalize(', msl)
+            self.assertNotIn('fast::normalize(', msl)
+            self.assertIn('precise::max(', msl)
+            seen = []
+            def fake_metallib(msls, out_dir, sdk, extra):
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                seen.append((sdk, list(extra)))
+                lib = Path(out_dir) / 'gl_shaders.metallib'
+                lib.write_bytes(b'MTLB')
+                return str(lib)
+            out = root / 'out'
+            with mock.patch.object(sys, 'argv', ['gl_shaders.py', str(src), str(out)]), \
+                 mock.patch.object(gl_shaders, 'metallib', side_effect=fake_metallib), \
+                 mock.patch.object(sys, 'stdout', io.StringIO()):
+                gl_shaders.main()
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], 'macosx')
+            self.assertIn('-fmetal-math-mode=relaxed', seen[0][1])
+
+    def test_crab_archive_glsl_sources(self):
+        vert = b'attribute highp vec4 pos;\nvoid main() { gl_Position = pos; }\n'
+        frag = b'void main() { gl_FragColor = vec4(1.0); }\n'
+        header = b'CRAB' + struct.pack('<I', 1)
+        members = [
+            ('shaders/test.vsh', vert, 0),
+            ('shaders/test.fsh', frag, 0),
+            ('shaders/compressed.vsh', vert, 1),   # compressed: ignored
+            ('shaders/not_shader.txt', b'hello', 0),
+            ('shaders/snippet.glsl', b'vec4 helper() { return vec4(1.0); }\n', 0),   # no main()
+        ]
+        body = bytearray(header)
+        toc_entries = []
+        for name, data, flags in members:
+            off = len(body)
+            body.extend(data)
+            toc_entries.append((off, len(data), flags, name.encode()))
+        toc_off = len(body)
+        toc = bytearray(struct.pack('<I', len(toc_entries)))
+        for off, size, flags, nb in toc_entries:
+            toc.extend(struct.pack('<IIBH', off, size, flags, len(nb)) + nb + struct.pack('<I', 0))
+        body.extend(toc)
+        body.extend(struct.pack('<I4s', toc_off, b'CAOE'))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'shaders.bar').write_bytes(bytes(body))
+            (root / 'other.bar').write_bytes(b'NOTCRAB')
+            found = list(gl_shaders.sources([str(root)]))
+            self.assertEqual(found, [
+                (vert, 'vert', '/shaders.bar:shaders/test.vsh'),
+                (frag, 'frag', '/shaders.bar:shaders/test.fsh'),
+            ])
+            # Also verify translation succeeds for both extracted GLSL ES 1.00 shaders
+            res_v = gl_shaders.translate(vert, 'vert', '0000000000000010', str(root))
+            res_f = gl_shaders.translate(frag, 'frag', '0000000000000011', str(root))
+            self.assertIsInstance(res_v, tuple, res_v)
+            self.assertIsInstance(res_f, tuple, res_f)
+
+    def test_desktop_420pack_brace_initializer(self):
+        # NVIDIA accepts C-style `{ ... }` aggregate initializers before GLSL 4.20 without an explicit extension directive (River City Girls Zero's modelview.fs).
+        frag = (b'#version 410\n'
+                b'struct Material { vec3 diffuse; float reflectivity; };\n'
+                b'uniform Material material = {vec3(0.75f, 0.25f, 0.0f), 32};\n'
+                b'out vec4 fragColor;\n'
+                b'void main() { fragColor = vec4(material.diffuse, material.reflectivity); }\n')
+        with tempfile.TemporaryDirectory() as td:
+            res = gl_shaders.translate(frag, 'frag', '0000000000000012', td)
+            self.assertIsInstance(res, tuple, res)
+            _, fields = res
+            self.assertIn('u:material.diffuse=0:vec3:0:0', fields)
+            self.assertIn('u:material.reflectivity=12:float:0:0', fields)
+
+
 def gpu_fixture(out):
     """Original GLSL → table and metallib → GL imports and GPU pixels in t_gl_imports.m."""
     out = Path(out); out.mkdir(exist_ok=True)
-    vert = ('#version 320 es\nprecision highp float;\nlayout(location=15) in vec4 position;\nout vec2 uv;\n'
-            'uniform vec4 shift;\nuniform sampler2D tex0;\nuniform Block { vec4 factors; };\n'
-            'void main() { gl_Position = position + shift + vec4(factors.x, 0, 0, 0); uv = vec2(0.75 + texture(tex0, vec2(0.25, 0.5)).g, shift.y + factors.z); }\n')
+    vert = ('#version 450 core\nlayout(location=15) in vec4 position;\nout vec2 uv;\n'
+            'uniform vec4 shift;\nuniform sampler2D tex0;\nlayout(binding=5) uniform Block { vec4 factors; };\n'
+            'void main() { gl_Position = position + shift + vec4(factors.x, 0, 0, 0); gl_ClipDistance[0] = -1.0;\n'
+            'uv = vec2(0.75 + texture(tex0, vec2(0.25, 0.5)).g, shift.y + factors.z); }\n')
     frag = ('#version 320 es\nprecision highp float;\nin vec2 uv;\nout vec4 color;\nuniform vec4 weight;\nuniform Block { vec4 factors; };\n'
             + ''.join(f'uniform sampler2D tex{i};\n' for i in range(17))
             + 'void main() { int i = int(gl_FragCoord.x) % 17; color = vec4(0);\n'
-            + ''.join(f'if (i == {i}) color = texture(tex{i}, uv) * weight * factors.y;\n' for i in range(17)) + 'color.g = uv.y * factors.y; }\n')
+            + ''.join(f'if (i == {i}) color = texture(tex{i}, uv) * weight * factors.y;\n' for i in range(17))
+            + 'gl_FragDepth = 0.25; color.g = uv.y * factors.y; color.b = gl_FragDepth; }\n')
     (out / 'resource.vert').write_text(vert); (out / 'resource.frag').write_text(frag)
     sys.argv = ['gl_shaders.py', str(out), str(out)]; gl_shaders.main()
 
